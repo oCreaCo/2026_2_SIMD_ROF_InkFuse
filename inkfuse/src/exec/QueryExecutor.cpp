@@ -78,6 +78,11 @@ PipelineExecutor::PipelineStats StepwiseExecutor::runQuery() {
       // Step 2: Run the pipelines.
       const auto pipe_stats = executor.runPipeline();
       total_stats.codegen_microseconds += pipe_stats.codegen_microseconds;
+      // Instrumentation: keep the per-pipeline records.
+      for (const auto& record : pipe_stats.pipelines) {
+         total_stats.pipelines.push_back(record);
+         total_stats.pipelines.back().pipeline_idx = pipeline_idx;
+      }
       // Run all tasks belonging to this pipeline.
       while (rt_tasks_it != rt_tasks.end() && rt_tasks_it->after_pipe <= pipeline_idx) {
          assert(rt_tasks_it->after_pipe == pipeline_idx);

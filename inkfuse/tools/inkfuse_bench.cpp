@@ -14,6 +14,7 @@
 DEFINE_string(scale_factor, "1", "scale factor in the data directory");
 DEFINE_int32(repetitions, 10, "how often each query should be run");
 DEFINE_bool(perf_events, false, "should we collect perf events for each query?");
+DEFINE_int32(threads, 0, "number of worker threads, 0 = all hardware threads");
 
 namespace {
 
@@ -77,7 +78,7 @@ int main(int argc, char* argv[]) {
    const auto reps = FLAGS_repetitions;
    const auto perf_events = FLAGS_perf_events;
 
-   const auto num_threads = perf_events ? 1 : std::max(1u, std::thread::hardware_concurrency());
+   const auto num_threads = perf_events ? 1 : (FLAGS_threads > 0 ? static_cast<unsigned>(FLAGS_threads) : std::max(1u, std::thread::hardware_concurrency()));
    std::cout << "Running on " << num_threads << " threads." << std::endl;
 
    // Populate the fragment cache.
@@ -113,7 +114,32 @@ int main(int argc, char* argv[]) {
       params.setParam("backend", backend_name);
       std::cout << "Benchmarking backend " << backend_name << "\n";
       // Measurements. Pairs of (total_time <milliseconds>, compilation_stalled <microseconds>).
-      std::vector<std::vector<std::pair<size_t, size_t>>> measurements(reps);
+      std::vector<std::vector<std::pair<size_t, size_t>>> measurements(queries.size());
+
+      // Instrumentation outputs (term project, Phase 1). Written outside the timed region.
+      std::ofstream pipeline_outfile;
+      std::ofstream hybrid_outfile;
+      if (!perf_events) {
+         const std::string p_name = "pipelines_inkfuse_" + backend_name + "_" + sf + ".csv";
+         pipeline_outfile.open(p_name);
+         if (!pipeline_outfile.is_open()) {
+            throw std::runtime_error("Could not open result file " + p_name);
+         }
+         pipeline_outfile << "engine,query,sf,rep,pipeline,wall_us,codegen_us,compiled_ready,compile_us,compile_ready_offset_us\n";
+         if (backend_mode == PipelineExecutor::ExecutionMode::Hybrid) {
+            const std::string h_name = "hybrid_morsels_inkfuse_" + backend_name + "_" + sf + ".csv";
+            hybrid_outfile.open(h_name);
+            if (!hybrid_outfile.is_open()) {
+               throw std::runtime_error("Could not open result file " + h_name);
+            }
+            hybrid_outfile << "engine,query,sf,rep,pipeline,thread,"
+                           << "warmup_interp_morsels,warmup_interp_tuples,"
+                           << "trial_compiled_morsels,trial_compiled_tuples,"
+                           << "trial_interp_morsels,trial_interp_tuples,"
+                           << "chosen_compiled_morsels,chosen_compiled_tuples,"
+                           << "chosen_interp_morsels,chosen_interp_tuples\n";
+         }
+      }
 
       // Run the queries.
       for (size_t k = 0; k < queries.size(); ++k) {
@@ -148,6 +174,25 @@ int main(int argc, char* argv[]) {
             const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(stop - start).count();
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             observations.emplace_back(millis, query_stats.codegen_microseconds);
+            if (!perf_events) {
+               for (const auto& p : query_stats.pipelines) {
+                  pipeline_outfile << "inkfuse_" << backend_name << "," << q_name << "," << sf << "," << rep << ","
+                                   << p.pipeline_idx << "," << p.wall_microseconds << "," << p.codegen_microseconds << ","
+                                   << p.compiled_ready << "," << p.compile_microseconds << "," << p.compile_ready_offset_microseconds << "\n";
+                  for (size_t t = 0; t < p.hybrid_threads.size(); ++t) {
+                     const auto& h = p.hybrid_threads[t];
+                     hybrid_outfile << "inkfuse_" << backend_name << "," << q_name << "," << sf << "," << rep << ","
+                                    << p.pipeline_idx << "," << t << ","
+                                    << h.warmup_interpreted.morsels << "," << h.warmup_interpreted.tuples << ","
+                                    << h.trial_compiled.morsels << "," << h.trial_compiled.tuples << ","
+                                    << h.trial_interpreted.morsels << "," << h.trial_interpreted.tuples << ","
+                                    << h.chosen_compiled.morsels << "," << h.chosen_compiled.tuples << ","
+                                    << h.chosen_interpreted.morsels << "," << h.chosen_interpreted.tuples << "\n";
+                  }
+               }
+               pipeline_outfile.flush();
+               hybrid_outfile.flush();
+            }
          }
       }
 

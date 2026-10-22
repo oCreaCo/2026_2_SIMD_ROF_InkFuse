@@ -7,6 +7,7 @@
 #include "exec/InterruptableJob.h"
 #include "exec/runners/CompiledRunner.h"
 #include "exec/runners/PipelineRunner.h"
+#include <chrono>
 #include <future>
 #include <map>
 #include <utility>
@@ -73,6 +74,46 @@ struct PipelineExecutor {
       size_t runtime_microseconds_st = 0;
       /// How much time was spent in runtime tasks (multi threaded part)?
       size_t runtime_microseconds_mt = 0;
+
+      // ---- Instrumentation (term project, Phase 1). Does not influence execution. ----
+      /// Number of morsels and tuples that took one execution path.
+      struct MorselCount {
+         size_t morsels = 0;
+         size_t tuples = 0;
+      };
+      /// Morsel counts of one worker thread in the hybrid backend, split by why a path was taken.
+      struct HybridThreadStats {
+         /// Interpreted before the compiled code was ready.
+         MorselCount warmup_interpreted;
+         /// Forced trials (the first `compile_trials` + `interpret_trials` of every 40 morsels).
+         MorselCount trial_compiled;
+         MorselCount trial_interpreted;
+         /// The remaining morsels, run with the path of higher measured throughput.
+         MorselCount chosen_compiled;
+         MorselCount chosen_interpreted;
+      };
+      /// Statistics of a single pipeline.
+      struct PipelineRecord {
+         /// Index of the pipeline within the query (set by the QueryExecutor).
+         size_t pipeline_idx = 0;
+         /// Wall-clock time of `runPipeline`, i.e. without runtime tasks after the pipeline.
+         size_t wall_microseconds = 0;
+         /// Same as `PipelineStats::codegen_microseconds`, for this pipeline only.
+         size_t codegen_microseconds = 0;
+         /// Was the generated code of all JIT fragments ready when the pipeline finished?
+         /// Always false for the interpreted backend.
+         bool compiled_ready = false;
+         /// Background compilation time (repipe + C generation + clang + dlopen) of all JIT fragments,
+         /// from the first kick-off to the last fragment being ready. -1 if not ready.
+         int64_t compile_microseconds = -1;
+         /// When the last JIT fragment became ready, relative to the start of `runPipeline`.
+         /// Negative if the code was ready before the pipeline started. Only valid if `compiled_ready`.
+         int64_t compile_ready_offset_microseconds = 0;
+         /// Hybrid backend only: per worker thread morsel counts, indexed by thread id.
+         std::vector<HybridThreadStats> hybrid_threads;
+      };
+      /// One record per executed pipeline, in execution order.
+      std::vector<PipelineRecord> pipelines;
    };
    /// Run the full pipeline to completion.
    PipelineStats runPipeline();
@@ -132,6 +173,10 @@ struct PipelineExecutor {
       InterruptableJob interrupt;
       /// Was fused mode set up successfully? Atomic since this is done asynchronously.
       bool fused_set_up = false;
+      /// Instrumentation: when compilation of this fragment was kicked off and when it became ready.
+      /// `compile_done` is protected by `compiled_lock` and only valid if `fused_set_up`.
+      std::chrono::steady_clock::time_point compile_start;
+      std::chrono::steady_clock::time_point compile_done;
    };
 
    /// Execution context. Unified across all runners as fuse chunks have to be shared.
@@ -160,6 +205,9 @@ struct PipelineExecutor {
 
    /// The background thread performing compilation.
    std::vector<std::thread> compilation_jobs;
+   /// Instrumentation: per-thread morsel counts of the hybrid backend. Every worker thread
+   /// writes only its own slot, once, at the end of its swimlane.
+   std::vector<PipelineStats::HybridThreadStats> hybrid_thread_stats;
 
    /// Query executor is responsible for running runtime tasks. It needs access to the
    /// ExecutionContext.

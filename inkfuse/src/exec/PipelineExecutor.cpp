@@ -6,6 +6,7 @@
 #include "exec/runners/InterpretedRunner.h"
 #include "runtime/MemoryRuntime.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -138,30 +139,37 @@ void PipelineExecutor::threadSwimlane(size_t thread_id, OnceBarrier& compile_pre
       bool fused_ready = false;
       bool terminate = false;
 
-      auto timeAndRunInterpreted = [&] {
+      // Instrumentation: thread-local morsel counts, published once at the end of the swimlane.
+      PipelineStats::HybridThreadStats thread_stats;
+
+      auto timeAndRunInterpreted = [&](PipelineStats::MorselCount& counter) {
          const auto start = std::chrono::steady_clock::now();
          const auto morsel = runInterpretedMorsel(thread_id);
          const auto stop = std::chrono::steady_clock::now();
          const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start).count();
          if (auto picked = std::get_if<Suboperator::PickedMorsel>(&morsel)) {
             decay(interpreted_throughput, static_cast<double>(picked->morsel_size) / nanos);
+            counter.morsels++;
+            counter.tuples += picked->morsel_size;
          }
          return std::holds_alternative<Suboperator::NoMoreMorsels>(morsel);
       };
 
-      auto timeAndRunCompiled = [&] {
+      auto timeAndRunCompiled = [&](PipelineStats::MorselCount& counter) {
          const auto start = std::chrono::steady_clock::now();
          const auto morsel = runFusedMorsel(thread_id);
          const auto stop = std::chrono::steady_clock::now();
          const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start).count();
          if (auto picked = std::get_if<Suboperator::PickedMorsel>(&morsel)) {
             decay(compiled_throughput, static_cast<double>(picked->morsel_size) / nanos);
+            counter.morsels++;
+            counter.tuples += picked->morsel_size;
          }
          return std::holds_alternative<Suboperator::NoMoreMorsels>(morsel);
       };
 
       while (!fused_ready && !terminate) {
-         terminate = timeAndRunInterpreted();
+         terminate = timeAndRunInterpreted(thread_stats.warmup_interpreted);
          std::unique_lock lock(compile_state[0]->compiled_lock);
          fused_ready = compile_state[0]->fused_set_up;
       }
@@ -183,28 +191,33 @@ void PipelineExecutor::threadSwimlane(size_t thread_id, OnceBarrier& compile_pre
       while (!terminate) {
          if (it_counter % iteration_size < compile_trials) {
             // For `compile_trials` morsels force the compiler
-            terminate = timeAndRunCompiled();
+            terminate = timeAndRunCompiled(thread_stats.trial_compiled);
          } else if (it_counter % iteration_size >= compile_trials &&
                     it_counter % iteration_size < (compile_trials + interpret_trials)) {
             // For `interpret_trials` of morsels force the interpreter
-            terminate = timeAndRunInterpreted();
+            terminate = timeAndRunInterpreted(thread_stats.trial_interpreted);
          } else if (compiled_throughput > interpreted_throughput) {
             // For the other 8 morsels, run the one with the highest throughput
-            terminate = timeAndRunCompiled();
+            terminate = timeAndRunCompiled(thread_stats.chosen_compiled);
          } else {
-            terminate = timeAndRunInterpreted();
+            terminate = timeAndRunInterpreted(thread_stats.chosen_interpreted);
          }
          std::pair<size_t, size_t> new_trials = computeTrials(interpreted_throughput, compiled_throughput);
          compile_trials = new_trials.first;
          interpret_trials = new_trials.second;
          it_counter++;
       }
+      hybrid_thread_stats[thread_id] = thread_stats;
    }
    resetCpuAffinity();
 }
 
 void PipelineExecutor::runSwimlanes() {
    const size_t num_threads = context->getNumThreads();
+   if (mode == ExecutionMode::Hybrid) {
+      // Instrumentation: one slot per worker thread.
+      hybrid_thread_stats.assign(num_threads, PipelineStats::HybridThreadStats{});
+   }
 
    // If we are in hybrid mode all threads need to synchronize around the compiled
    // code becoming ready.
@@ -312,6 +325,35 @@ PipelineExecutor::PipelineStats PipelineExecutor::runPipeline() {
          }
       }).detach();
    }
+
+   // Instrumentation: per-pipeline record.
+   const auto end_execution_ts = std::chrono::steady_clock::now();
+   PipelineStats::PipelineRecord record;
+   record.wall_microseconds = std::chrono::duration_cast<std::chrono::microseconds>(end_execution_ts - start_execution_ts).count();
+   record.codegen_microseconds = result.codegen_microseconds;
+   if (!compile_state.empty()) {
+      bool all_ready = true;
+      auto first_start = compile_state[0]->compile_start;
+      auto last_done = compile_state[0]->compile_start;
+      for (auto& state : compile_state) {
+         std::unique_lock lock(state->compiled_lock);
+         first_start = std::min(first_start, state->compile_start);
+         if (!state->fused_set_up) {
+            all_ready = false;
+            break;
+         }
+         last_done = std::max(last_done, state->compile_done);
+      }
+      if (all_ready) {
+         record.compiled_ready = true;
+         record.compile_microseconds = std::chrono::duration_cast<std::chrono::microseconds>(last_done - first_start).count();
+         record.compile_ready_offset_microseconds = std::chrono::duration_cast<std::chrono::microseconds>(last_done - start_execution_ts).count();
+      }
+   }
+   if (mode == ExecutionMode::Hybrid) {
+      record.hybrid_threads = std::move(hybrid_thread_stats);
+   }
+   result.pipelines.push_back(std::move(record));
    return result;
 }
 
@@ -368,6 +410,8 @@ void PipelineExecutor::setUpInterpreted() {
 std::vector<std::thread> PipelineExecutor::setUpFusedAsync(ExecutionMode mode) {
    // Create a compile state for the respective JIT interval.
    auto attach_compile_state = [&](size_t start, size_t end) {
+      // Instrumentation: compilation time includes repiping and C generation.
+      const auto compile_start = std::chrono::steady_clock::now();
       auto repiped = pipe.repipeRequired(start, end);
       const bool with_parallel_codegen = repiped->supportsParallelCodegen();
       std::pair<size_t, size_t> jit_interval{start, end};
@@ -375,6 +419,7 @@ std::vector<std::thread> PipelineExecutor::setUpFusedAsync(ExecutionMode mode) {
       std::string fragment_name = full_name + "_" + std::to_string(start) + "_" + std::to_string(end);
       auto runner = std::make_unique<CompiledRunner>(std::move(repiped), *context, fragment_name);
       compile_state.emplace_back(std::make_shared<AsyncCompileState>(control_block, context, jit_interval));
+      compile_state.back()->compile_start = compile_start;
       // In the hybrid mode we detach the runner thread so that we don't have to wait on subprocess termination.
       // This makes things much faster, but requires that the async thread does not access any member
       // of this PipelineExecutor. The thread might be alive longer.
@@ -394,6 +439,7 @@ std::vector<std::thread> PipelineExecutor::setUpFusedAsync(ExecutionMode mode) {
             std::unique_lock lock(state->compiled_lock);
             state->compiled = std::move(runner);
             state->fused_set_up = true;
+            state->compile_done = std::chrono::steady_clock::now();
          }
       });
    };
