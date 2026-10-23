@@ -263,6 +263,14 @@ add_executable(inkfuse_runner
 set_property(TARGET inkfuse_runner PROPERTY ENABLE_EXPORTS 1)
 target_link_libraries(inkfuse_runner PRIVATE inkfuse gflags Threads::Threads)
 
+# Term project, Phase 3: dump pipelines and simulate JIT | JIT cuts (no execution)
+add_executable(inkfuse_plan_dump
+    tools/inkfuse_plan_dump.cpp
+    $<TARGET_OBJECTS:inkfuse_runtime>
+)
+set_property(TARGET inkfuse_plan_dump PROPERTY ENABLE_EXPORTS 1)
+target_link_libraries(inkfuse_plan_dump PRIVATE inkfuse gflags Threads::Threads)
+
 # inkfuse binary for benchmarking TPC-H queries in the reproducibility folder
 add_executable(inkfuse_bench 
     tools/inkfuse_bench.cpp
