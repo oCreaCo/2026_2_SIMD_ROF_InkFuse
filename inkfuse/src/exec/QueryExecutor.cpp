@@ -1,5 +1,6 @@
 #include "exec/QueryExecutor.h"
 #include "algebra/Aggregation.h"
+#include "algebra/ProbeCut.h"
 #include "algebra/suboperators/sources/TableScanSource.h"
 #include "exec/MachineProfile.h"
 
@@ -98,6 +99,14 @@ StepwiseExecutor::StepwiseExecutor(PipelineExecutor::QueryControlBlockArc contro
 
 void StepwiseExecutor::prepareQuery() {
    const auto& pipes = control_block->dag.getPipelines();
+   if (mode == PipelineExecutor::ExecutionMode::HybridROF) {
+      // Step 1: only the probes of hash tables estimated to exceed the cache stay cut. The estimates of the plan's
+      // operators are made here, before any pipeline runs, from the table statistics.
+      if (!control_block->estimates) {
+         control_block->estimates = std::make_shared<const PlanEstimates>(estimatePlan(*control_block->root));
+      }
+      applyProbeCutRule(control_block->dag, *control_block->estimates);
+   }
    for (size_t idx = 0; idx < pipes.size(); ++idx) {
       // Step 1: Set up the executors for the pipelines.
       const auto& pipe = pipes[idx];
@@ -113,6 +122,7 @@ void StepwiseExecutor::prepareQuery() {
             executor.preparePipeline(PipelineExecutor::ExecutionMode::Fused);
             break;
          case PipelineExecutor::ExecutionMode::ROF:
+         case PipelineExecutor::ExecutionMode::HybridROF:
             executor.preparePipeline(PipelineExecutor::ExecutionMode::ROF);
             break;
          default:

@@ -1,4 +1,5 @@
 #include "algebra/Aggregation.h"
+#include "algebra/ProbeCut.h"
 #include "algebra/suboperators/ColumnFilter.h"
 #include "algebra/suboperators/sinks/CountingSink.h"
 #include "common/Helpers.h"
@@ -8,6 +9,7 @@
 #include "gtest/gtest.h"
 #include "storage/TableStatistics.h"
 #include <filesystem>
+#include <limits>
 #include <unistd.h>
 
 namespace inkfuse {
@@ -122,10 +124,109 @@ INSTANTIATE_TEST_CASE_P(
          PipelineExecutor::ExecutionMode::Fused,
          PipelineExecutor::ExecutionMode::Interpreted,
          PipelineExecutor::ExecutionMode::ROF,
-         PipelineExecutor::ExecutionMode::Hybrid)),
+         PipelineExecutor::ExecutionMode::Hybrid,
+         PipelineExecutor::ExecutionMode::HybridROF)),
    [](const ::testing::TestParamInfo<std::tuple<std::string, PipelineExecutor::ExecutionMode>>& info) -> std::string {
       return std::get<0>(info.param) + "_mode_" + std::to_string(static_cast<uint8_t>(std::get<1>(info.param)));
    });
+
+// Term project, Step 1: the probe cut rule (algebra/ProbeCut.h). Every hash table of the test data fits into the
+// cache, so the tests above run the modes of the term project without a cut at a probe. Here the cache size is set:
+// with 0 every probe stays cut (the plan of the ROF backend), with the maximum none does.
+class TPCHProbeCutTestT : public ::testing::TestWithParam<std::tuple<std::string, PipelineExecutor::ExecutionMode, bool>> {
+   public:
+   static void SetUpTestCase() { TPCHQueriesTestT::SetUpTestCase(); }
+   static void TearDownTestCase() { TPCHQueriesTestT::TearDownTestCase(); }
+};
+
+// The probes of a plan that are cut: the first suboperator of every ROF interval.
+std::vector<const Suboperator*> cutProbes(const PipelineDAG& dag) {
+   std::vector<const Suboperator*> res;
+   for (const auto& pipe : dag.getPipelines()) {
+      for (const auto& subop : pipe->getSubops()) {
+         if (subop->getOptimizationProperties().rof_strategy == Suboperator::OptimizationProperties::ROFStrategy::BeginVectorized) {
+            res.push_back(subop.get());
+         }
+      }
+   }
+   return res;
+}
+
+TEST_P(TPCHProbeCutTestT, run) {
+   const std::string test_name = std::get<0>(GetParam());
+   const auto mode = std::get<1>(GetParam());
+   const bool cut = std::get<2>(GetParam());
+   auto root = generator_map.at(test_name)(*TPCHQueriesTestT::schema);
+   auto& printer = root->printer;
+   auto control_block = std::make_shared<PipelineExecutor::QueryControlBlock>(std::move(root));
+   std::stringstream stream;
+   printer->setOstream(stream);
+   const size_t probes = cutProbes(control_block->dag).size();
+   EXPECT_GT(probes, 0);
+   const size_t cache_bytes = probeCutCacheBytes();
+   probeCutCacheBytes() = cut ? 0 : std::numeric_limits<size_t>::max();
+   // A name of its own keeps the generated /tmp/<name>.so apart from the other tests'.
+   QueryExecutor::runQuery(control_block, mode, test_name + (cut ? "_pcut_" : "_pfused_") + std::to_string(static_cast<int>(mode)), 8);
+   probeCutCacheBytes() = cache_bytes;
+   EXPECT_EQ(cutProbes(control_block->dag).size(), cut ? probes : 0);
+   EXPECT_EQ(printer->num_rows, expected_rows.at(test_name));
+}
+
+INSTANTIATE_TEST_CASE_P(
+   tpch_probe_cut,
+   TPCHProbeCutTestT,
+   ::testing::Combine(
+      ::testing::Values("q3", "q4", "q5", "q14", "q18", "q19", "q_bigjoin"),
+      ::testing::Values(
+         PipelineExecutor::ExecutionMode::HybridROF),
+      ::testing::Bool()),
+   [](const ::testing::TestParamInfo<std::tuple<std::string, PipelineExecutor::ExecutionMode, bool>>& info) -> std::string {
+      return std::get<0>(info.param) + "_mode_" + std::to_string(static_cast<uint8_t>(std::get<1>(info.param))) + (std::get<2>(info.param) ? "_cut" : "_fused");
+   });
+
+// The rule keeps the cut of exactly the probes whose estimated hash table is larger than the cache. The ROF backend
+// does not apply the rule.
+TEST(ProbeCutRuleTest, by_table_size) {
+   Schema schema = tpch::getTPCHSchema();
+   helpers::loadDataInto(schema, "test/tpch/testdata", true);
+   PipelineExecutor::QueryControlBlock control_block(generator_map.at("q5")(schema));
+   const PlanEstimates estimates = estimatePlan(*control_block.root);
+   const std::vector<const Suboperator*> probes = cutProbes(control_block.dag);
+   ASSERT_EQ(probes.size(), 5);
+   // The smallest hash table as the cache: its probe is fused, the probes of the larger tables stay cut.
+   double smallest = std::numeric_limits<double>::max();
+   for (const Suboperator* probe : probes) {
+      ASSERT_GT(estimates.at(probe->getSourceOp()).table_bytes, 0);
+      smallest = std::min(smallest, estimates.at(probe->getSourceOp()).table_bytes);
+   }
+   const size_t cache_bytes = probeCutCacheBytes();
+   // Without an estimate, and with a cache of unknown size, every probe stays cut.
+   EXPECT_EQ(applyProbeCutRule(control_block.dag, PlanEstimates{}), 0);
+   probeCutCacheBytes() = 0;
+   EXPECT_EQ(applyProbeCutRule(control_block.dag, estimates), 0);
+   EXPECT_EQ(cutProbes(control_block.dag).size(), 5);
+   probeCutCacheBytes() = static_cast<size_t>(smallest);
+   const size_t fused = applyProbeCutRule(control_block.dag, estimates);
+   probeCutCacheBytes() = cache_bytes;
+   EXPECT_GT(fused, 0);
+   EXPECT_LT(fused, 5);
+   const std::vector<const Suboperator*> kept = cutProbes(control_block.dag);
+   EXPECT_EQ(kept.size(), 5 - fused);
+   for (const Suboperator* probe : probes) {
+      const bool is_kept = std::find(kept.begin(), kept.end(), probe) != kept.end();
+      EXPECT_EQ(is_kept, estimates.at(probe->getSourceOp()).table_bytes > smallest);
+   }
+   // No ROF interval is left half marked.
+   for (const auto& pipe : control_block.dag.getPipelines()) {
+      size_t begins = 0;
+      size_t ends = 0;
+      for (const auto& subop : pipe->getSubops()) {
+         begins += subop->getOptimizationProperties().rof_strategy == Suboperator::OptimizationProperties::ROFStrategy::BeginVectorized;
+         ends += subop->getOptimizationProperties().rof_strategy == Suboperator::OptimizationProperties::ROFStrategy::EndVectorized;
+      }
+      EXPECT_EQ(begins, ends);
+   }
+}
 
 // The runtime task curve of the machine profile: between two points linear in the logarithms of size and time,
 // below the smallest table its time, above the largest proportional to the size. It is saved and loaded.

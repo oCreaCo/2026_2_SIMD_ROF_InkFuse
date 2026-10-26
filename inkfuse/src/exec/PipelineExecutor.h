@@ -57,6 +57,11 @@ struct PipelineExecutor {
       ROF,
       /// In hybrid mode, we switch between fused and interpreted execution based on runtime statistics.
       Hybrid,
+      /// Like hybrid mode, but the compiled path runs the ROF plan instead of the fully fused pipeline. Of the ROF
+      /// plan's cuts only those at the probes of hash tables estimated to exceed the cache are kept
+      /// (algebra/ProbeCut.h). Unlike ROF, the probe section is compiled too: JIT (.. hash + prefetch) | JIT (lookup
+      /// ..) instead of JIT | AOT probe | JIT. Term project, Step 1.
+      HybridROF,
    };
 
    /// Create a new pipeline executor.
@@ -155,6 +160,13 @@ struct PipelineExecutor {
    Suboperator::PickMorselResult runInterpretedMorsel(size_t thread_id);
    /// Run a full morsel through the ROF path.
    Suboperator::PickMorselResult runROFMorsel(size_t thread_id);
+
+   /// Is this one of the hybrid modes switching between interpreted and compiled execution?
+   bool isHybrid() const { return mode == ExecutionMode::Hybrid || mode == ExecutionMode::HybridROF; }
+   /// The preparation mode for the compiled path of a hybrid mode: Fused for Hybrid, ROF for HybridROF.
+   ExecutionMode hybridCompiledMode() const { return mode == ExecutionMode::HybridROF ? ExecutionMode::ROF : ExecutionMode::Fused; }
+   /// Hybrid modes: are all JIT fragments compiled? Takes every fragment's `compiled_lock`.
+   bool allFragmentsReady();
 
    // Run a morsel and retry it if the `restart_flag` gets set to true.
    // This is needed to defend against e.g. hash table resizes without

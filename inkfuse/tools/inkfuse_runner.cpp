@@ -116,6 +116,8 @@ int main(int argc, char* argv[]) {
          return PipelineExecutor::ExecutionMode::Interpreted;
       } else if (str == "Hybrid") {
          return PipelineExecutor::ExecutionMode::Hybrid;
+      } else if (str == "HybridROF") {
+         return PipelineExecutor::ExecutionMode::HybridROF;
       } else if (str == "ROF") {
          return PipelineExecutor::ExecutionMode::ROF;
       } else {

@@ -76,6 +76,7 @@ set(RUNTIME_SRC_CC
 set(SRC_CC
         "${CMAKE_SOURCE_DIR}/src/algebra/Pipeline.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/PlanEstimator.cpp"
+        "${CMAKE_SOURCE_DIR}/src/algebra/ProbeCut.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/Print.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/Aggregation.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/AggregationMerger.cpp"

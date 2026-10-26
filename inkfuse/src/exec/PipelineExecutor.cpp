@@ -145,6 +145,7 @@ void PipelineExecutor::threadSwimlane(size_t thread_id, OnceBarrier& compile_pre
       // Run ROF morsels until exhaustion.
       while (std::holds_alternative<Suboperator::PickedMorsel>(runROFMorsel(thread_id))) {}
    } else {
+      assert(isHybrid());
       // Dynamically switch between vectorization and compilation depending on the performance.
 
       // Last measured pipeline throughput.
@@ -181,7 +182,7 @@ void PipelineExecutor::threadSwimlane(size_t thread_id, OnceBarrier& compile_pre
 
       auto timeAndRunCompiled = [&](PipelineStats::MorselCount& counter) {
          const auto start = std::chrono::steady_clock::now();
-         const auto morsel = runFusedMorsel(thread_id);
+         const auto morsel = mode == ExecutionMode::HybridROF ? runROFMorsel(thread_id) : runFusedMorsel(thread_id);
          const auto stop = std::chrono::steady_clock::now();
          const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start).count();
          if (auto picked = std::get_if<Suboperator::PickedMorsel>(&morsel)) {
@@ -194,8 +195,13 @@ void PipelineExecutor::threadSwimlane(size_t thread_id, OnceBarrier& compile_pre
 
       while (!fused_ready && !terminate) {
          terminate = timeAndRunInterpreted(thread_stats.warmup_interpreted);
-         std::unique_lock lock(compile_state[0]->compiled_lock);
-         fused_ready = compile_state[0]->fused_set_up;
+         if (mode == ExecutionMode::Hybrid) {
+            std::unique_lock lock(compile_state[0]->compiled_lock);
+            fused_ready = compile_state[0]->fused_set_up;
+         } else {
+            // HybridROF: the compiled path needs every JIT fragment.
+            fused_ready = allFragmentsReady();
+         }
       }
 
       // Code is ready - set up for compiled execution. All threads synchronize around
@@ -238,7 +244,7 @@ void PipelineExecutor::threadSwimlane(size_t thread_id, OnceBarrier& compile_pre
 
 void PipelineExecutor::runSwimlanes() {
    const size_t num_threads = context->getNumThreads();
-   if (mode == ExecutionMode::Hybrid) {
+   if (isHybrid()) {
       // Instrumentation: one slot per worker thread.
       hybrid_thread_stats.assign(num_threads, PipelineStats::HybridThreadStats{});
    }
@@ -252,6 +258,16 @@ void PipelineExecutor::runSwimlanes() {
       num_threads,
       // Called by the last worker registering with the OnceBarrier.
       [&]() {
+         if (mode == ExecutionMode::HybridROF) {
+            // Same as below, but all JIT fragments have to be ready before any is set up.
+            if (allFragmentsReady()) {
+               for (auto& state : compile_state) {
+                  std::unique_lock lock(state->compiled_lock);
+                  state->compiled->setUpState();
+               }
+            }
+            return;
+         }
          std::unique_lock lock(compile_state[0]->compiled_lock);
          if (compile_state[0]->compiled) {
             // If `compile_state->complied` is not set up yet, then all threads picked all of
@@ -330,10 +346,10 @@ PipelineExecutor::PipelineStats PipelineExecutor::runPipeline() {
       // Execute.
       runSwimlanes();
    } else {
-      assert(mode == ExecutionMode::Hybrid);
+      assert(isHybrid());
       // Prepare interpreter and kick off background compilation.
       preparePipeline(ExecutionMode::Interpreted);
-      preparePipeline(ExecutionMode::Fused);
+      preparePipeline(hybridCompiledMode());
 
       for (auto& interpreter : interpreters) {
          interpreter->setUpState();
@@ -377,7 +393,7 @@ PipelineExecutor::PipelineStats PipelineExecutor::runPipeline() {
          record.compile_ready_offset_microseconds = std::chrono::duration_cast<std::chrono::microseconds>(last_done - start_execution_ts).count();
       }
    }
-   if (mode == ExecutionMode::Hybrid) {
+   if (isHybrid()) {
       record.hybrid_threads = std::move(hybrid_thread_stats);
    }
    if (!subop_thread_profiles.empty()) {
@@ -398,6 +414,16 @@ PipelineExecutor::PipelineStats PipelineExecutor::runPipeline() {
    }
    result.pipelines.push_back(std::move(record));
    return result;
+}
+
+bool PipelineExecutor::allFragmentsReady() {
+   for (auto& state : compile_state) {
+      std::unique_lock lock(state->compiled_lock);
+      if (!state->fused_set_up) {
+         return false;
+      }
+   }
+   return !compile_state.empty();
 }
 
 Suboperator::PickMorselResult PipelineExecutor::runMorsel(size_t thread_id) {
@@ -497,10 +523,21 @@ std::vector<std::thread> PipelineExecutor::setUpFusedAsync(ExecutionMode mode) {
       // Figure out which fragments need to be compiled based on the suboperator optimization
       // properties.
       auto& subops = pipe.getSubops();
+      // Step 1: the new modes compile the probe section too. The JIT fragment in front of the lookup keeps the
+      // hash + prefetch of the whole morsel, the next one starts with the lookup. The ROF backend keeps its AOT probe.
+      const bool jit_probe = this->mode != ExecutionMode::ROF;
       bool in_vectorized_interval = false;
       size_t curr_interval_start = 0;
       for (size_t k = 0; k < subops.size(); ++k) {
          auto& curr_subop = subops[k];
+         if (jit_probe) {
+            // JIT | JIT at the lookup (the last suboperator of the probe section).
+            if (curr_subop->getOptimizationProperties().rof_strategy == ROFStrategy::EndVectorized) {
+               ret.emplace_back(attach_compile_state(curr_interval_start, k));
+               curr_interval_start = k;
+            }
+            continue;
+         }
          if (curr_subop->getOptimizationProperties().rof_strategy == ROFStrategy::BeginVectorized) {
             // Vectorization should start at this suboperator. This means we need to compile
             // a fragment for the previous interval.

@@ -87,6 +87,8 @@ const std::vector<Backend> backends = {
    {"interpreted", PipelineExecutor::ExecutionMode::Interpreted},
    {"fused", PipelineExecutor::ExecutionMode::Fused},
    {"rof", PipelineExecutor::ExecutionMode::ROF},
+   // Step 1.
+   {"hybrid_rof", PipelineExecutor::ExecutionMode::HybridROF},
    // Calibration of the pruning cost model: the interpreted backend with the suboperator profile.
    // Its latency includes the profiling overhead.
    {"interpreted_prof", PipelineExecutor::ExecutionMode::Interpreted, true},
@@ -209,7 +211,7 @@ int main(int argc, char* argv[]) {
             throw std::runtime_error("Could not open result file " + p_name);
          }
          run.pipeline_outfile << "engine,query,sf,rep,pipeline,wall_us,codegen_us,compiled_ready,compile_us,compile_ready_offset_us,runtime_st_us,runtime_mt_us,task,task_bytes,est_runtime_us\n";
-         if (backend_mode == PipelineExecutor::ExecutionMode::Hybrid) {
+         if (backend_mode == PipelineExecutor::ExecutionMode::Hybrid || backend_mode == PipelineExecutor::ExecutionMode::HybridROF) {
             const std::string h_name = "hybrid_morsels_inkfuse_" + backend.name + "_" + sf + ".csv";
             run.hybrid_outfile.open(h_name);
             if (!run.hybrid_outfile.is_open()) {

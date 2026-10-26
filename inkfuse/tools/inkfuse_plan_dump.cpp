@@ -7,8 +7,10 @@
 #include "algebra/Aggregation.h"
 #include "algebra/Pipeline.h"
 #include "algebra/PlanEstimator.h"
+#include "algebra/ProbeCut.h"
 #include "algebra/suboperators/ColumnFilter.h"
 #include "algebra/suboperators/sinks/FuseChunkSink.h"
+#include "algebra/suboperators/sources/TableScanSource.h"
 #include "codegen/backend_c/BackendC.h"
 #include "common/Helpers.h"
 #include "common/TPCH.h"
@@ -25,6 +27,7 @@
 
 DEFINE_string(queries, "q6,q19", "comma separated TPC-H queries");
 DEFINE_string(out, "plan_dump", "output directory for the generated C fragments");
+DEFINE_bool(rof_fragments, false, "instead of simulating cuts, list the JIT fragments of the existing ROF backend and their boundary sinks");
 DEFINE_string(data, "", "directory with the .tbl files: load them and collect the table statistics");
 DEFINE_int32(sample_runs, 128, "with -data: runs of the statistics sample per relation");
 DEFINE_int32(sample_run_length, 32, "with -data: consecutive rows per run of the statistics sample");
@@ -128,6 +131,8 @@ void dumpFragment(const Pipeline& pipe, size_t start, size_t end, const std::str
 ///   cut <query> <pipeline> <pass rate> <#branches> {<reach> <pass> <transitions>}   (first filter with branches)
 ///   trans <query> <pipeline> <transitions of the whole predicate of that filter>
 ///   groups <query> <pipeline> <groups of the pipeline's aggregation>
+/// and the decision the Step 1 mode takes with them:
+///   probe <query> <pipeline> <bytes of the join's hash table> <1: the probe stays cut, 0: not>   (every hash join probe)
 void dumpEstimates(const std::string& q, PipelineExecutor::QueryControlBlock& control_block) {
    const auto start = std::chrono::steady_clock::now();
    const PlanEstimates estimates = estimatePlan(*control_block.root);
@@ -140,6 +145,22 @@ void dumpEstimates(const std::string& q, PipelineExecutor::QueryControlBlock& co
    const double warm = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - again).count() / 20;
    std::cout << "# " << q << ": estimated in " << micros << " us (repeated: " << warm << " us)\n";
    const auto& pipes = control_block.dag.getPipelines();
+   // Step 1: the probes (pipeline, first suboperator) and what the probe cut rule does with them, as in
+   // StepwiseExecutor::prepareQuery.
+   std::vector<std::pair<size_t, const Suboperator*>> probes;
+   for (size_t p = 0; p < pipes.size(); ++p) {
+      for (const auto& op : pipes[p]->getSubops()) {
+         if (op->getOptimizationProperties().rof_strategy == ROFStrategy::BeginVectorized) {
+            probes.emplace_back(p, op.get());
+         }
+      }
+   }
+   applyProbeCutRule(control_block.dag, estimates);
+   for (const auto& [p, op] : probes) {
+      const auto est = estimates.find(op->getSourceOp());
+      std::cout << "probe " << q << " " << p << " " << (est == estimates.end() ? 0.0 : est->second.table_bytes) << " "
+                << (op->getOptimizationProperties().rof_strategy == ROFStrategy::BeginVectorized) << "\n";
+   }
    for (size_t p = 0; p < pipes.size(); ++p) {
       const auto& subops = pipes[p]->getSubops();
       auto find = [&](const Suboperator& op) -> const OpEstimate* {
@@ -224,6 +245,37 @@ int main(int argc, char* argv[]) {
       for (size_t p = 0; p < pipes.size(); ++p) {
          const auto& pipe = *pipes[p];
          std::cout << "== " << q << " pipeline " << p << " (" << pipe.getSubops().size() << " suboperators)\n";
+         if (FLAGS_rof_fragments) {
+            // Same interval logic as PipelineExecutor::setUpFusedAsync (ROF branch).
+            const auto& subops = pipe.getSubops();
+            std::vector<std::pair<size_t, size_t>> jit;
+            size_t start = 0;
+            bool in_vec = false;
+            for (size_t k = 0; k < subops.size(); ++k) {
+               const auto strat = subops[k]->getOptimizationProperties().rof_strategy;
+               if (strat == ROFStrategy::BeginVectorized) {
+                  in_vec = true;
+                  jit.emplace_back(start, k);
+               }
+               if (strat == ROFStrategy::EndVectorized) {
+                  start = k + 1;
+                  in_vec = false;
+               }
+            }
+            if (!in_vec) jit.emplace_back(start, subops.size());
+            for (auto [s0, e0] : jit) {
+               auto frag = pipe.repipeRequired(s0, e0);
+               std::cout << "  JIT [" << s0 << "," << e0 << "[ sinks:";
+               for (const auto& op : frag->getSubops()) {
+                  if (!dynamic_cast<const FuseChunkSink*>(op.get())) continue;
+                  const IU* iu = op->getSourceIUs()[0];
+                  const bool scan_iu = dynamic_cast<const TScanIUProvider*>(&pipe.getProvider(*iu)) != nullptr;
+                  std::cout << " " << iuDesc(iu) << (scan_iu ? "[SCAN_IU]" : "");
+               }
+               std::cout << "\n";
+            }
+            continue;
+         }
          printSubops(pipe, "  ");
          // Candidate cuts: before every ColumnFilterScope (A) and after its ColumnFilterLogics (B).
          const auto& subops = pipe.getSubops();

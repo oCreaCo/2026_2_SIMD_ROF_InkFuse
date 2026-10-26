@@ -96,7 +96,8 @@ INSTANTIATE_TEST_CASE_P(basic_multithreaded, MultithreadedScanExprFilterTestT,
                         ::testing::Combine(
                            ::testing::Values(PipelineExecutor::ExecutionMode::Fused,
                                              PipelineExecutor::ExecutionMode::Interpreted,
-                                             PipelineExecutor::ExecutionMode::Hybrid),
+                                             PipelineExecutor::ExecutionMode::Hybrid,
+                                             PipelineExecutor::ExecutionMode::HybridROF),
                            ::testing::Values(1, 2, 4, 8)));
 
 } // namespace inkfuse
