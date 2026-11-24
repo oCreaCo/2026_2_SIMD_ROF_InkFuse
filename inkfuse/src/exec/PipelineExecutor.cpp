@@ -1,5 +1,6 @@
 #include "exec/PipelineExecutor.h"
 #include "algebra/Print.h"
+#include "algebra/SimdSplit.h"
 #include "algebra/suboperators/sinks/FuseChunkSink.h"
 #include "algebra/suboperators/sources/FuseChunkSource.h"
 #include "exec/InterruptableJob.h"
@@ -99,7 +100,7 @@ void PipelineExecutor::preparePipeline(ExecutionMode prep_mode) {
       throw std::runtime_error("Prepare can only be called with compiled/interpreted mode");
    }
 
-   if ((prep_mode == ExecutionMode::Fused || prep_mode == ExecutionMode::ROF) && !compiler_setup_started) {
+   if ((prep_mode == ExecutionMode::Fused || prep_mode == ExecutionMode::ROF || prep_mode == ExecutionMode::ROFSimd) && !compiler_setup_started) {
       // Prepare asynchronous compilation on a background thread.
       compilation_jobs = setUpFusedAsync(prep_mode);
       compiler_setup_started = true;
@@ -141,7 +142,7 @@ void PipelineExecutor::threadSwimlane(size_t thread_id, OnceBarrier& compile_pre
    } else if (mode == ExecutionMode::Interpreted) {
       // Run interpreted morsels till exhaustion.
       while (std::holds_alternative<Suboperator::PickedMorsel>(runInterpretedMorsel(thread_id))) {}
-   } else if (mode == ExecutionMode::ROF) {
+   } else if (mode == ExecutionMode::ROF || mode == ExecutionMode::ROFSimd) {
       // Run ROF morsels until exhaustion.
       while (std::holds_alternative<Suboperator::PickedMorsel>(runROFMorsel(thread_id))) {}
    } else {
@@ -182,7 +183,10 @@ void PipelineExecutor::threadSwimlane(size_t thread_id, OnceBarrier& compile_pre
 
       auto timeAndRunCompiled = [&](PipelineStats::MorselCount& counter) {
          const auto start = std::chrono::steady_clock::now();
-         const auto morsel = mode == ExecutionMode::HybridROF ? runROFMorsel(thread_id) : runFusedMorsel(thread_id);
+         if (mode == ExecutionMode::HybridROFSimd && simd_split) {
+            restoreZeroCopyColumns(thread_id);
+         }
+         const auto morsel = mode == ExecutionMode::Hybrid ? runFusedMorsel(thread_id) : runROFMorsel(thread_id);
          const auto stop = std::chrono::steady_clock::now();
          const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start).count();
          if (auto picked = std::get_if<Suboperator::PickedMorsel>(&morsel)) {
@@ -258,9 +262,15 @@ void PipelineExecutor::runSwimlanes() {
       num_threads,
       // Called by the last worker registering with the OnceBarrier.
       [&]() {
-         if (mode == ExecutionMode::HybridROF) {
+         if (mode == ExecutionMode::HybridROF || mode == ExecutionMode::HybridROFSimd) {
             // Same as below, but all JIT fragments have to be ready before any is set up.
             if (allFragmentsReady()) {
+               if (mode == ExecutionMode::HybridROFSimd && simd_split) {
+                  // FuseChunkSinks capture the column buffers during setup. All workers wait at the barrier.
+                  for (size_t thread_id = 0; thread_id < num_threads; ++thread_id) {
+                     restoreZeroCopyColumns(thread_id);
+                  }
+               }
                for (auto& state : compile_state) {
                   std::unique_lock lock(state->compiled_lock);
                   state->compiled->setUpState();
@@ -321,9 +331,9 @@ PipelineExecutor::PipelineStats PipelineExecutor::runPipeline() {
 
       // Execute.
       runSwimlanes();
-   } else if (mode == ExecutionMode::ROF) {
+   } else if (mode == ExecutionMode::ROF || mode == ExecutionMode::ROFSimd) {
       // Prepare ROF fragments.
-      preparePipeline(ExecutionMode::ROF);
+      preparePipeline(mode);
       for (auto& compile_job : compilation_jobs) {
          if (compile_job.joinable()) {
             compile_job.join();
@@ -416,6 +426,12 @@ PipelineExecutor::PipelineStats PipelineExecutor::runPipeline() {
    return result;
 }
 
+void PipelineExecutor::restoreZeroCopyColumns(size_t thread_id) {
+   for (auto& interpreter : interpreters) {
+      static_cast<InterpretedRunner&>(*interpreter).restoreZeroCopyColumn(thread_id);
+   }
+}
+
 bool PipelineExecutor::allFragmentsReady() {
    for (auto& state : compile_state) {
       std::unique_lock lock(state->compiled_lock);
@@ -478,8 +494,23 @@ void PipelineExecutor::setUpInterpreted() {
 }
 
 std::vector<std::thread> PipelineExecutor::setUpFusedAsync(ExecutionMode mode) {
+   OptimizationHints hints;
+   const PlanEstimates* estimates = control_block ? control_block->estimates.get() : nullptr;
+   if (mode == ExecutionMode::ROFSimd) {
+      // Step 2: the SIMD split marker. The cost model reads the estimates of this pipeline's filter.
+      const auto cut = markSimdSplit(pipe, estimates);
+      simd_split = cut.has_value();
+      // A pipeline that is not cut is compiled exactly like ROF (the local counters are only needed to vectorize
+      // a predicate fragment; on Q14 p1 they cost 5% in the uncut loop).
+      hints.sink_local_counter = cut.has_value();
+   }
    // Create a compile state for the respective JIT interval.
-   auto attach_compile_state = [&](size_t start, size_t end) {
+   // `predicate_fragment`: the JIT fragment in front of a SIMD split (ROFSimd only).
+   auto attach_compile_state = [&](size_t start, size_t end, bool predicate_fragment = false) {
+      OptimizationHints fragment_hints = hints;
+      fragment_hints.force_vectorize_loop = predicate_fragment;
+      // Lower the predicate fragment's loop to AVX-512 intrinsics.
+      fragment_hints.explicit_simd_loop = predicate_fragment;
       // Instrumentation: compilation time includes repiping and C generation.
       const auto compile_start = std::chrono::steady_clock::now();
       auto repiped = pipe.repipeRequired(start, end);
@@ -487,7 +518,7 @@ std::vector<std::thread> PipelineExecutor::setUpFusedAsync(ExecutionMode mode) {
       std::pair<size_t, size_t> jit_interval{start, end};
       // Create a fragment name that will be unique across different ROF intervals in the pipeline.
       std::string fragment_name = full_name + "_" + std::to_string(start) + "_" + std::to_string(end);
-      auto runner = std::make_unique<CompiledRunner>(std::move(repiped), *context, fragment_name);
+      auto runner = std::make_unique<CompiledRunner>(std::move(repiped), *context, fragment_name, fragment_hints);
       compile_state.emplace_back(std::make_shared<AsyncCompileState>(control_block, context, jit_interval));
       compile_state.back()->compile_start = compile_start;
       // In the hybrid mode we detach the runner thread so that we don't have to wait on subprocess termination.
@@ -518,7 +549,7 @@ std::vector<std::thread> PipelineExecutor::setUpFusedAsync(ExecutionMode mode) {
       std::vector<std::thread> ret;
       ret.emplace_back(attach_compile_state(0, pipe.getSubops().size()));
       return ret;
-   } else if (mode == ExecutionMode::ROF) {
+   } else if (mode == ExecutionMode::ROF || mode == ExecutionMode::ROFSimd) {
       std::vector<std::thread> ret;
       // Figure out which fragments need to be compiled based on the suboperator optimization
       // properties.
@@ -530,6 +561,12 @@ std::vector<std::thread> PipelineExecutor::setUpFusedAsync(ExecutionMode mode) {
       size_t curr_interval_start = 0;
       for (size_t k = 0; k < subops.size(); ++k) {
          auto& curr_subop = subops[k];
+         if (mode == ExecutionMode::ROFSimd && curr_subop->getOptimizationProperties().rof_strategy == ROFStrategy::SplitJIT) {
+            // JIT | JIT: end the current JIT fragment and start a new one at this suboperator.
+            assert(!in_vectorized_interval && k > curr_interval_start);
+            ret.emplace_back(attach_compile_state(curr_interval_start, k, true));
+            curr_interval_start = k;
+         }
          if (jit_probe) {
             // JIT | JIT at the lookup (the last suboperator of the probe section).
             if (curr_subop->getOptimizationProperties().rof_strategy == ROFStrategy::EndVectorized) {

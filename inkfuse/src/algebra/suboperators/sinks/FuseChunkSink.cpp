@@ -34,6 +34,10 @@ void FuseChunkSink::consume(const IU& iu, CompilationContext& context) {
    const IR::Stmt* decl_size_ptr;
    // A custom iterator for dynamically sized types.
    const IR::Stmt* decl_custom_iterator;
+   // Local row counter, only with `sink_local_counter`. Read from the size pointer before the loop,
+   // written back after the loop.
+   const bool local_counter = context.getOptimizationHints().sink_local_counter;
+   const IR::Stmt* decl_local_count = nullptr;
    {
       // In a first step we get the raw data pointer and size pointer and extract it into the root scope.
       auto state_expr_1 = context.accessGlobalState(*this);
@@ -69,6 +73,16 @@ void FuseChunkSink::consume(const IU& iu, CompilationContext& context) {
       preamble_stmts.push_back(std::move(assign_data));
       preamble_stmts.push_back(std::move(decl_size));
       preamble_stmts.push_back(std::move(assign_size));
+      if (local_counter) {
+         auto count_name = getVarIdentifier();
+         count_name << "_count";
+         decl_local_count = preamble_stmts.emplace_back(IR::DeclareStmt::build(count_name.str(), IR::UnsignedInt::build(8))).get();
+         preamble_stmts.push_back(IR::AssignmentStmt::build(*decl_local_count, IR::DerefExpr::build(IR::VarRefExpr::build(*decl_size_ptr))));
+         // Write the count back once the loop is done.
+         context.appendEpilogue(IR::AssignmentStmt::build(
+            IR::DerefExpr::build(IR::VarRefExpr::build(*decl_size_ptr)),
+            IR::VarRefExpr::build(*decl_local_count)));
+      }
       if (is_variable_size_type) {
          // This is a dynamically sized type and we have to carry our own iterator.
          // Usually the `size` is enough to perform offsetting logic, but this is not the case
@@ -111,14 +125,26 @@ void FuseChunkSink::consume(const IU& iu, CompilationContext& context) {
 
    } else {
       // Assign value into output buffer. This is done by adding the offset to the data pointer and dereferencing.
+      auto offset = local_counter ? IR::VarRefExpr::build(*decl_local_count) : IR::DerefExpr::build(IR::VarRefExpr::build(*decl_size_ptr));
       auto assign = IR::AssignmentStmt::build(
          IR::DerefExpr::build(
             IR::ArithmeticExpr::build(
                IR::VarRefExpr::build(*decl_data_ptr),
-               IR::DerefExpr::build(IR::VarRefExpr::build(*decl_size_ptr)),
+               std::move(offset),
                IR::ArithmeticExpr::Opcode::Add)),
          IR::VarRefExpr::build(input_iu));
       builder.appendStmt(std::move(assign));
+   }
+
+   if (local_counter) {
+      // Update the local counter only.
+      builder.appendStmt(IR::AssignmentStmt::build(
+         *decl_local_count,
+         IR::ArithmeticExpr::build(
+            IR::VarRefExpr::build(*decl_local_count),
+            IR::ConstExpr::build(IR::UI<8>::build(1)),
+            IR::ArithmeticExpr::Opcode::Add)));
+      return;
    }
 
    // And update the size counter.

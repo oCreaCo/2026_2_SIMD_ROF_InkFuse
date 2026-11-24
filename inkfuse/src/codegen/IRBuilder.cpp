@@ -97,6 +97,8 @@ While & While::operator=(While&& other) noexcept
    expr.swap(other.expr);
    body.swap(other.body);
    finished = other.finished;
+   force_vectorize = other.force_vectorize;
+   explicit_simd = other.explicit_simd;
    other.finished = true;
    return *this;
 }
@@ -111,7 +113,10 @@ void While::End()
    // Install original block again.
    builder->curr_block = original_block;
    // Create the while statement.
-   StmtPtr stmt = std::make_unique<WhileStmt>(std::move(expr), std::move(body));
+   auto while_stmt = std::make_unique<WhileStmt>(std::move(expr), std::move(body));
+   while_stmt->force_vectorize = force_vectorize;
+   while_stmt->explicit_simd = explicit_simd;
+   StmtPtr stmt = std::move(while_stmt);
    // Add it as the first one to the original builder.
    builder->appendStmt(std::move(stmt));
    // Finished can only be entered once.

@@ -68,6 +68,12 @@ struct LoopDriver : public TemplatedSuboperator<LoopDriverState> {
             IR::VarRefExpr::build(*decl_start_ptr),
             IR::VarRefExpr::build(*decl_end_ptr),
             IR::ArithmeticExpr::Opcode::Less));
+      if (context.getOptimizationHints().force_vectorize_loop) {
+         this->opt_while->forceVectorize();
+      }
+      if (context.getOptimizationHints().explicit_simd_loop) {
+         this->opt_while->explicitSimd();
+      }
       {
          // Generate code for downstream consumers.
          context.notifyIUsReady(*this);

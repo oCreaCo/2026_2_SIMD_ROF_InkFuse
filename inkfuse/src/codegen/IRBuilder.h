@@ -63,6 +63,10 @@ struct While {
 
    // End the while statement.
    void End();
+   // Ask the C compiler to vectorize this loop, also beyond its runtime alias check threshold.
+   void forceVectorize() { force_vectorize = true; }
+   // Ask the C backend to lower this loop to SIMD intrinsics (see WhileStmt::explicit_simd).
+   void explicitSimd() { explicit_simd = true; }
 
    // Destructor. Ends statement if not done yet.
    ~While();
@@ -82,6 +86,10 @@ struct While {
    BlockPtr body;
    /// Is the statement finished?
    bool finished = false;
+   /// See `forceVectorize`.
+   bool force_vectorize = false;
+   /// See `explicitSimd`.
+   bool explicit_simd = false;
 };
 
 struct FunctionBuilder {

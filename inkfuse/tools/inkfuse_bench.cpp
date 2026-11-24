@@ -82,6 +82,9 @@ struct Backend {
    bool profile_suboperators = false;
 };
 
+/// The decisions of the Step 2 modes (ROFSimd, HybridROFSimd) read the table statistics collected after loading
+/// (storage/TableStatistics.h).
+/// The names keep the suffixes of the measurement records: auto = cut chosen by the cost model.
 const std::vector<Backend> backends = {
    {"hybrid", PipelineExecutor::ExecutionMode::Hybrid},
    {"interpreted", PipelineExecutor::ExecutionMode::Interpreted},
@@ -89,6 +92,9 @@ const std::vector<Backend> backends = {
    {"rof", PipelineExecutor::ExecutionMode::ROF},
    // Step 1.
    {"hybrid_rof", PipelineExecutor::ExecutionMode::HybridROF},
+   // Step 2, and its compiled path alone (static).
+   {"rof_simd_auto", PipelineExecutor::ExecutionMode::ROFSimd},
+   {"hybrid_rof_simd_auto", PipelineExecutor::ExecutionMode::HybridROFSimd},
    // Calibration of the pruning cost model: the interpreted backend with the suboperator profile.
    // Its latency includes the profiling overhead.
    {"interpreted_prof", PipelineExecutor::ExecutionMode::Interpreted, true},
@@ -211,7 +217,8 @@ int main(int argc, char* argv[]) {
             throw std::runtime_error("Could not open result file " + p_name);
          }
          run.pipeline_outfile << "engine,query,sf,rep,pipeline,wall_us,codegen_us,compiled_ready,compile_us,compile_ready_offset_us,runtime_st_us,runtime_mt_us,task,task_bytes,est_runtime_us\n";
-         if (backend_mode == PipelineExecutor::ExecutionMode::Hybrid || backend_mode == PipelineExecutor::ExecutionMode::HybridROF) {
+         if (backend_mode == PipelineExecutor::ExecutionMode::Hybrid || backend_mode == PipelineExecutor::ExecutionMode::HybridROF ||
+             backend_mode == PipelineExecutor::ExecutionMode::HybridROFSimd) {
             const std::string h_name = "hybrid_morsels_inkfuse_" + backend.name + "_" + sf + ".csv";
             run.hybrid_outfile.open(h_name);
             if (!run.hybrid_outfile.is_open()) {

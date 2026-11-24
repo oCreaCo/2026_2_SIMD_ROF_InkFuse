@@ -108,6 +108,11 @@ struct WhileStmt : public Stmt {
    ExprPtr expr;
    /// Block within the while statement.
    BlockPtr while_block;
+   /// Emit `#pragma clang loop vectorize(enable)` for this loop (term project, Step 2a).
+   bool force_vectorize = false;
+   /// The C backend emits an AVX-512 version of this loop in front of the scalar one if it supports every
+   /// statement in the body, otherwise only the scalar loop (term project, Step 2b). See BackendC.
+   bool explicit_simd = false;
 };
 
 /// Statement visitor utility.

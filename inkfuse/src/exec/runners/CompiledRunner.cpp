@@ -12,8 +12,8 @@ std::atomic<size_t> runner_id = 0;
 
 }
 
-CompiledRunner::CompiledRunner(PipelinePtr pipe_, ExecutionContext& context_, std::string name_)
-   : PipelineRunner(std::move(pipe_), context_), name(std::move(name_))
+CompiledRunner::CompiledRunner(PipelinePtr pipe_, ExecutionContext& context_, std::string name_, OptimizationHints hints_)
+   : PipelineRunner(std::move(pipe_), context_), name(std::move(name_)), hints(hints_)
 {
    if (name.empty()) {
       name = "pipeline_" + std::to_string(runner_id++);
@@ -23,7 +23,7 @@ CompiledRunner::CompiledRunner(PipelinePtr pipe_, ExecutionContext& context_, st
 void CompiledRunner::generateC()
 {
    // Create IR program for the pipeline.
-   CompilationContext comp(name, *pipe);
+   CompilationContext comp(name, *pipe, hints);
    comp.compile();
    // Generate C code.
    program = backend.generate(comp.getProgram());

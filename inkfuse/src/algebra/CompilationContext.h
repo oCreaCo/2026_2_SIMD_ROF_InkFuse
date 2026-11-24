@@ -30,6 +30,20 @@ struct OptimizationHints {
    };
 
    CodegenMode mode = CodegenMode::OperatorFusing;
+
+   /// FuseChunkSinks count rows in a local variable and write the size back after the loop,
+   /// instead of incrementing the column size through a pointer for every row. The pointer
+   /// increment may alias the output buffers and blocks auto-vectorization.
+   /// Only enabled for the JIT fragments of the ROFSimd / HybridROFSimd modes (term project, Step 2a).
+   bool sink_local_counter = false;
+
+   /// The driving loop gets `#pragma clang loop vectorize(enable)`. Clang keeps its runtime alias checks
+   /// but ignores their count limit. Only enabled for the predicate fragment cut by the SIMD split pass.
+   bool force_vectorize_loop = false;
+
+   /// The C backend lowers the driving loop to AVX-512 intrinsics if every statement in it is supported
+   /// (term project, Step 2b). Only enabled for the predicate fragment cut by the SIMD split pass.
+   bool explicit_simd_loop = false;
 };
 
 /// Context for compiling a single pipeline.
@@ -67,6 +81,10 @@ struct CompilationContext {
 
    /// Get the optimization hints for the generated program.
    const OptimizationHints& getOptimizationHints() const;
+
+   /// Add a statement that runs once after the pipeline loop, right before the function returns.
+   /// Used by FuseChunkSinks with `sink_local_counter` to write their row count back.
+   void appendEpilogue(IR::StmtPtr stmt);
 
    private:
    static IR::FunctionBuilder createFctBuilder(IR::IRBuilder& program, std::string fct_name);
@@ -106,6 +124,8 @@ struct CompilationContext {
    std::unordered_set<const Suboperator*> producing_no_request;
    /// IU declarations.
    std::map<const IU*, const IR::Stmt*> iu_declarations;
+   /// Statements appended after the pipeline loop (see `appendEpilogue`).
+   std::vector<IR::StmtPtr> epilogue;
 };
 
 }

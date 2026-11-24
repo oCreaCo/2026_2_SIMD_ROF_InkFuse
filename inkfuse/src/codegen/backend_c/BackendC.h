@@ -16,7 +16,8 @@ struct BackendC;
 
 /// Backend program in C.
 struct BackendProgramC : public IR::BackendProgram {
-   BackendProgramC(BackendC& backend_, std::string program_, std::string program_name_) : backend(&backend_), program(std::move(program_)), program_name(std::move(program_name_)){};
+   BackendProgramC(BackendC& backend_, std::string program_, std::string program_name_, bool uses_simd_intrinsics_ = false)
+      : backend(&backend_), program(std::move(program_)), program_name(std::move(program_name_)), uses_simd_intrinsics(uses_simd_intrinsics_){};
 
    ~BackendProgramC() override;
 
@@ -48,6 +49,9 @@ struct BackendProgramC : public IR::BackendProgram {
    const std::string program;
    /// The program name.
    const std::string program_name;
+   /// The program includes <immintrin.h> (term project, Step 2b). The JIT compile then loads the
+   /// precompiled header SIMD_INTRINSICS_PCH: parsing the header costs ~125 ms per compilation otherwise.
+   const bool uses_simd_intrinsics;
    /// Handle to the dlopened so.
    void* handle = nullptr;
 };

@@ -112,7 +112,9 @@ INSTANTIATE_TEST_CASE_P(basic_multithreaded, MultithreadedAggTestT,
                                              PipelineExecutor::ExecutionMode::Interpreted,
                                              PipelineExecutor::ExecutionMode::ROF,
                                              PipelineExecutor::ExecutionMode::Hybrid,
-                                             PipelineExecutor::ExecutionMode::HybridROF),
+                                             PipelineExecutor::ExecutionMode::HybridROF,
+                                             PipelineExecutor::ExecutionMode::ROFSimd,
+                                             PipelineExecutor::ExecutionMode::HybridROFSimd),
                            ::testing::Values(1, 8, 16)));
 
 } // namespace

@@ -8,6 +8,7 @@
 #include "algebra/Pipeline.h"
 #include "algebra/PlanEstimator.h"
 #include "algebra/ProbeCut.h"
+#include "algebra/SimdSplit.h"
 #include "algebra/suboperators/ColumnFilter.h"
 #include "algebra/suboperators/sinks/FuseChunkSink.h"
 #include "algebra/suboperators/sources/TableScanSource.h"
@@ -34,6 +35,7 @@ DEFINE_int32(sample_run_length, 32, "with -data: consecutive rows per run of the
 DEFINE_string(sample_seeds, "42", "with -data: seed of the statistics sample; -estimates takes a comma separated list and prints one section per seed");
 DEFINE_string(machine_profile, "", "machine profile (exec/MachineProfile.h) whose constants the decisions use; default: built-in constants");
 DEFINE_bool(estimates, false, "instead of simulating cuts, print what the plan estimator derives from the table statistics for every pipeline (needs -data)");
+DEFINE_bool(simd_splits, false, "like -rof_fragments, but for the ROFSimd backend: run the SIMD split pass and dump every JIT fragment's C as that backend generates it (the decisions need the table statistics: -data, else the tables are empty: no SIMD split, no probe is cut)");
 
 namespace {
 
@@ -42,10 +44,11 @@ using ROFStrategy = Suboperator::OptimizationProperties::ROFStrategy;
 
 const std::map<std::string, decltype(tpch::q1)*> queries = {
    {"q1", tpch::q1}, {"q3", tpch::q3}, {"q4", tpch::q4}, {"q5", tpch::q5}, {"q6", tpch::q6},
-   {"q13", tpch::q13}, {"q14", tpch::q14}, {"q19", tpch::q19}, {"q_bigjoin", tpch::q_bigjoin},
+   {"q13", tpch::q13}, {"q14", tpch::q14}, {"q18", tpch::q18}, {"q19", tpch::q19}, {"q_bigjoin", tpch::q_bigjoin},
    {"q10", tpch::q10}, {"q11", tpch::q11}, {"q12", tpch::q12}, {"q17", tpch::q17},
    {"q2", tpch::q2}, {"q7", tpch::q7}, {"q8", tpch::q8}, {"q9", tpch::q9}, {"q15", tpch::q15},
-   {"q16", tpch::q16}, {"q20", tpch::q20}, {"q21", tpch::q21}, {"q22", tpch::q22}};
+   {"q16", tpch::q16}, {"q20", tpch::q20}, {"q21", tpch::q21}, {"q22", tpch::q22},
+   {"l_count", tpch::l_count}, {"l_point", tpch::l_point}};
 
 std::string className(const Suboperator& op) {
    int status = 0;
@@ -94,7 +97,7 @@ void printSubops(const Pipeline& pipe, const std::string& indent) {
 }
 
 /// Repipe [start, end[ like the ROF backend, print it and dump its C code.
-void dumpFragment(const Pipeline& pipe, size_t start, size_t end, const std::string& name) {
+void dumpFragment(const Pipeline& pipe, size_t start, size_t end, const std::string& name, OptimizationHints hints = {}) {
    auto frag = pipe.repipeRequired(start, end);
    size_t sink_bytes = 0;
    std::cout << "    fragment [" << start << "," << end << "[ -> " << name << ".c\n";
@@ -118,7 +121,7 @@ void dumpFragment(const Pipeline& pipe, size_t start, size_t end, const std::str
       return;
    }
    BackendC backend;
-   CompilationContext comp(name, *frag);
+   CompilationContext comp(name, *frag, hints);
    comp.compile();
    auto program = backend.generate(comp.getProgram());
    program->dump();
@@ -131,8 +134,9 @@ void dumpFragment(const Pipeline& pipe, size_t start, size_t end, const std::str
 ///   cut <query> <pipeline> <pass rate> <#branches> {<reach> <pass> <transitions>}   (first filter with branches)
 ///   trans <query> <pipeline> <transitions of the whole predicate of that filter>
 ///   groups <query> <pipeline> <groups of the pipeline's aggregation>
-/// and the decision the Step 1 mode takes with them:
+/// and the decisions the Step 1 and Step 2 modes take with them:
 ///   probe <query> <pipeline> <bytes of the join's hash table> <1: the probe stays cut, 0: not>   (every hash join probe)
+///   split <query> <pipeline> <cut position or -> <S_fused> <H> <gain>   (pipelines with a legal cut)
 void dumpEstimates(const std::string& q, PipelineExecutor::QueryControlBlock& control_block) {
    const auto start = std::chrono::steady_clock::now();
    const PlanEstimates estimates = estimatePlan(*control_block.root);
@@ -145,8 +149,8 @@ void dumpEstimates(const std::string& q, PipelineExecutor::QueryControlBlock& co
    const double warm = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - again).count() / 20;
    std::cout << "# " << q << ": estimated in " << micros << " us (repeated: " << warm << " us)\n";
    const auto& pipes = control_block.dag.getPipelines();
-   // Step 1: the probes (pipeline, first suboperator) and what the probe cut rule does with them, as in
-   // StepwiseExecutor::prepareQuery.
+   // Step 1: the probes (pipeline, first suboperator) and what the probe cut rule does with them. Applied first, as
+   // in StepwiseExecutor::prepareQuery: the Step 2 decisions below read the plan that runs.
    std::vector<std::pair<size_t, const Suboperator*>> probes;
    for (size_t p = 0; p < pipes.size(); ++p) {
       for (const auto& op : pipes[p]->getSubops()) {
@@ -198,6 +202,12 @@ void dumpEstimates(const std::string& q, PipelineExecutor::QueryControlBlock& co
          const OpEstimate* est = find(*subops.back());
          std::cout << "groups " << q << " " << p << " " << (est && est->known ? std::to_string(est->rows_out) : "?") << "\n";
       }
+      SimdCutChoice choice;
+      const auto cut = markSimdSplit(*pipes[p], &estimates, &choice);
+      if (choice.cut) {
+         auto opt = [](const auto& v) { return v ? std::to_string(*v) : std::string("-"); };
+         std::cout << "split " << q << " " << p << " " << opt(cut) << " " << choice.s_fused << " " << choice.h << " " << opt(choice.gain) << "\n";
+      }
    }
 }
 
@@ -242,17 +252,49 @@ int main(int argc, char* argv[]) {
       names.clear();
       auto control_block = std::make_shared<PipelineExecutor::QueryControlBlock>(queries.at(q)(schema));
       const auto& pipes = control_block->dag.getPipelines();
+      // What StepwiseExecutor::prepareQuery derives from the table statistics.
+      const PlanEstimates estimates = estimatePlan(*control_block->root);
+      if (FLAGS_simd_splits) {
+         // The probe cuts of the Step 2 modes.
+         applyProbeCutRule(control_block->dag, estimates);
+      }
       for (size_t p = 0; p < pipes.size(); ++p) {
          const auto& pipe = *pipes[p];
          std::cout << "== " << q << " pipeline " << p << " (" << pipe.getSubops().size() << " suboperators)\n";
-         if (FLAGS_rof_fragments) {
-            // Same interval logic as PipelineExecutor::setUpFusedAsync (ROF branch).
+         if (FLAGS_rof_fragments || FLAGS_simd_splits) {
+            // Same interval logic and hints as PipelineExecutor::setUpFusedAsync (ROF / ROFSimd branch). The ROFSimd
+            // backend compiles the probe section too (JIT | JIT at the lookup), the ROF backend has an AOT probe.
+            bool simd_split = false;
+            if (FLAGS_simd_splits) {
+               SimdCutChoice choice;
+               const auto split = markSimdSplit(*pipes[p], &estimates, &choice);
+               simd_split = split.has_value();
+               std::cout << "  SIMD split: " << (split ? std::to_string(*split) + " (" + pipe.getSubops()[*split]->id() + ")" : "none") << "\n";
+               if (choice.cut) {
+                  auto opt = [](const auto& v) { return v ? std::to_string(*v) : std::string("-"); };
+                  std::cout << "  cost model: stats=" << (choice.has_stats ? "yes" : "no") << " cut=" << opt(choice.cut)
+                            << " bytes=" << choice.bytes << " multi_pack=" << choice.multi_pack
+                            << " S_fused=" << choice.s_fused << " H=" << choice.h << " gain=" << opt(choice.gain)
+                            << " chosen=" << opt(choice.chosen) << "\n";
+               }
+            }
             const auto& subops = pipe.getSubops();
             std::vector<std::pair<size_t, size_t>> jit;
             size_t start = 0;
             bool in_vec = false;
             for (size_t k = 0; k < subops.size(); ++k) {
                const auto strat = subops[k]->getOptimizationProperties().rof_strategy;
+               if (strat == ROFStrategy::SplitJIT) {
+                  jit.emplace_back(start, k);
+                  start = k;
+               }
+               if (FLAGS_simd_splits) {
+                  if (strat == ROFStrategy::EndVectorized) {
+                     jit.emplace_back(start, k);
+                     start = k;
+                  }
+                  continue;
+               }
                if (strat == ROFStrategy::BeginVectorized) {
                   in_vec = true;
                   jit.emplace_back(start, k);
@@ -273,6 +315,13 @@ int main(int argc, char* argv[]) {
                   std::cout << " " << iuDesc(iu) << (scan_iu ? "[SCAN_IU]" : "");
                }
                std::cout << "\n";
+               if (FLAGS_simd_splits) {
+                  OptimizationHints hints;
+                  hints.sink_local_counter = simd_split;
+                  hints.force_vectorize_loop = e0 < subops.size() && subops[e0]->getOptimizationProperties().rof_strategy == ROFStrategy::SplitJIT;
+                  hints.explicit_simd_loop = hints.force_vectorize_loop;
+                  dumpFragment(pipe, s0, e0, "simd_" + q + "_p" + std::to_string(p) + "_" + std::to_string(s0) + "_" + std::to_string(e0), hints);
+               }
             }
             continue;
          }

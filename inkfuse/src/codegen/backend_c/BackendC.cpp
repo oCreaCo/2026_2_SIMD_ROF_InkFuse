@@ -1,4 +1,5 @@
 #include "codegen/backend_c/BackendC.h"
+#include "codegen/backend_c/SimdLoweringC.h"
 #include "exec/InterruptableJob.h"
 #include <fstream>
 #include <sstream>
@@ -15,6 +16,34 @@ namespace {
 #endif
 
 static constexpr bool debug_mode = false;
+
+/// Precompiled <immintrin.h> for programs with explicit SIMD loops (Step 2b), see CMakeLists.txt.
+constexpr const char* SIMD_INTRINSICS_PCH = "/tmp/inkfuse_simd_intrinsics.pch";
+
+/// Does the block contain a loop marked for explicit SIMD lowering (Step 2b)?
+bool containsExplicitSimdLoop(const IR::Block& block) {
+   for (const auto& stmt : block.statements) {
+      if (auto loop = dynamic_cast<const IR::WhileStmt*>(stmt.get())) {
+         if (loop->explicit_simd || containsExplicitSimdLoop(*loop->while_block)) {
+            return true;
+         }
+      } else if (auto if_stmt = dynamic_cast<const IR::IfStmt*>(stmt.get())) {
+         if (containsExplicitSimdLoop(*if_stmt->if_block) || containsExplicitSimdLoop(*if_stmt->else_block)) {
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+bool containsExplicitSimdLoop(const IR::Program& program) {
+   for (const auto& fct : program.getFunctions()) {
+      if (fct->getBody() && containsExplicitSimdLoop(*fct->getBody())) {
+         return true;
+      }
+   }
+   return false;
+}
 
 /// Generate the path for the c program.
 std::string path(std::string_view program_name) {
@@ -70,6 +99,10 @@ void BackendProgramC::compileJIT(InterruptableJob& interrupt) {
       command << " -g -O0 -gdwarf-4 ";
    } else {
       command << " -march=native -O3 ";
+      if (uses_simd_intrinsics) {
+         // Built by the inkfuse_install_runtime target with the same flags.
+         command << " -include-pch " << SIMD_INTRINSICS_PCH << " ";
+      }
    }
    // Add flto to generate LLVM bytecode that allows powerful link-time optimizations
    command << " -fPIC -shared -o ";
@@ -212,6 +245,11 @@ std::unique_ptr<IR::BackendProgram> BackendC::generate(const IR::Program& progra
 
    // Step 1: Set up the preamble.
    createPreamble(writer, program.program_name == "global_runtime");
+   const bool uses_simd_intrinsics = containsExplicitSimdLoop(program);
+   if (uses_simd_intrinsics) {
+      // Step 2b: only programs with an explicit SIMD loop include the intrinsics header.
+      writer.stmt(false).stream() << "#include <immintrin.h>\n";
+   }
 
    // Step 2: Set up the includes.
    for (const auto& include : program.getIncludes()) {
@@ -228,7 +266,7 @@ std::unique_ptr<IR::BackendProgram> BackendC::generate(const IR::Program& progra
       compileFunction(*function, writer);
    }
 
-   return std::make_unique<BackendProgramC>(*this, writer.str(), program.program_name);
+   return std::make_unique<BackendProgramC>(*this, writer.str(), program.program_name, uses_simd_intrinsics);
 }
 
 void BackendC::createPreamble(ScopedWriter& writer, bool is_runtime) {
@@ -399,6 +437,30 @@ void BackendC::compileStatement(const IR::Stmt& statement, ScopedWriter& writer)
       }
 
       bool visitWhile(const IR::WhileStmt& stmt, ScopedWriter& writer) {
+         std::optional<std::vector<std::string>> simd_loop;
+         if (stmt.explicit_simd) {
+            // Step 2b: AVX-512 loop in front, the scalar loop only handles the remaining rows.
+            std::string failure;
+            simd_loop = lowerSimdWhile(stmt, &failure);
+            if (!simd_loop) {
+               writer.stmt(false).stream() << "// Step 2b: explicit SIMD lowering not applied: " << failure;
+            }
+         }
+         if (simd_loop) {
+            writer.stmt(false).stream() << "#if " << simd_lowering_guard;
+            for (const auto& line : *simd_loop) {
+               writer.stmt(false).stream() << line;
+            }
+            writer.stmt(false).stream() << "#pragma clang loop vectorize(disable)";
+            writer.stmt(false).stream() << "#else";
+         }
+         if (stmt.force_vectorize) {
+            auto pragma = writer.stmt(false);
+            pragma.stream() << "#pragma clang loop vectorize(enable)";
+         }
+         if (simd_loop) {
+            writer.stmt(false).stream() << "#endif";
+         }
          {
             // Set up actual while statement.
             auto while_head = writer.stmt(false);

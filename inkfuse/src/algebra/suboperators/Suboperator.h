@@ -142,6 +142,9 @@ struct Suboperator {
          BeginVectorized,
          /// End interpreting suboperators in a vectorized fashion at this point.
          EndVectorized,
+         /// Start a new JIT fragment at this suboperator (JIT | JIT). Only set by the SIMD split
+         /// pass and only honored by the ROFSimd / HybridROFSimd execution modes.
+         SplitJIT,
       };
       /// ROF Strategy for this suboperator.
       ROFStrategy rof_strategy = ROFStrategy::Default;

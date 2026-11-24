@@ -120,6 +120,10 @@ int main(int argc, char* argv[]) {
          return PipelineExecutor::ExecutionMode::HybridROF;
       } else if (str == "ROF") {
          return PipelineExecutor::ExecutionMode::ROF;
+      } else if (str == "ROFSimd") {
+         return PipelineExecutor::ExecutionMode::ROFSimd;
+      } else if (str == "HybridROFSimd") {
+         return PipelineExecutor::ExecutionMode::HybridROFSimd;
       } else {
          return std::nullopt;
       }

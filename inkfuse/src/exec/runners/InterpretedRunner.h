@@ -24,6 +24,10 @@ struct InterpretedRunner final : public PipelineRunner {
    /// actually doing any work.
    void runMorsel(size_t thread_id) override;
 
+   /// A zero-copy scan points the FuseChunk column of the scanned IU into the table. Re-install the
+   /// column's own buffer for the given thread (no-op if this thread never ran the zero-copy scan).
+   void restoreZeroCopyColumn(size_t thread_id);
+
    private:
    /// Get the properly repiped pipeline for the actual execution.
    static PipelinePtr getRepiped(const Pipeline& backing_pipeline, size_t idx);

@@ -62,6 +62,12 @@ struct PipelineExecutor {
       /// (algebra/ProbeCut.h). Unlike ROF, the probe section is compiled too: JIT (.. hash + prefetch) | JIT (lookup
       /// ..) instead of JIT | AOT probe | JIT. Term project, Step 1.
       HybridROF,
+      /// Like the compiled path of HybridROF, and with the SIMD split (table scan pipelines with SIMD-able
+      /// predicates are additionally cut at the first filter where the cost model says so, JIT·SIMD | JIT). The
+      /// decisions read the table statistics. Term project, Step 2.
+      ROFSimd,
+      /// Like HybridROF, but the compiled path runs the ROFSimd plan. Term project, Step 2.
+      HybridROFSimd,
    };
 
    /// Create a new pipeline executor.
@@ -162,11 +168,24 @@ struct PipelineExecutor {
    Suboperator::PickMorselResult runROFMorsel(size_t thread_id);
 
    /// Is this one of the hybrid modes switching between interpreted and compiled execution?
-   bool isHybrid() const { return mode == ExecutionMode::Hybrid || mode == ExecutionMode::HybridROF; }
-   /// The preparation mode for the compiled path of a hybrid mode: Fused for Hybrid, ROF for HybridROF.
-   ExecutionMode hybridCompiledMode() const { return mode == ExecutionMode::HybridROF ? ExecutionMode::ROF : ExecutionMode::Fused; }
+   bool isHybrid() const { return mode == ExecutionMode::Hybrid || mode == ExecutionMode::HybridROF || mode == ExecutionMode::HybridROFSimd; }
+   /// The preparation mode for the compiled path of a hybrid mode: Fused for Hybrid, ROF for HybridROF,
+   /// ROFSimd for HybridROFSimd.
+   ExecutionMode hybridCompiledMode() const {
+      if (mode == ExecutionMode::HybridROF) {
+         return ExecutionMode::ROF;
+      }
+      if (mode == ExecutionMode::HybridROFSimd) {
+         return ExecutionMode::ROFSimd;
+      }
+      return ExecutionMode::Fused;
+   }
    /// Hybrid modes: are all JIT fragments compiled? Takes every fragment's `compiled_lock`.
    bool allFragmentsReady();
+   /// HybridROFSimd: undo the interpreter's zero-copy scans for this thread, so that the FuseChunk
+   /// columns of scanned IUs point to their own buffers again. A JIT fragment may write these columns
+   /// through a FuseChunkSink; without this, it would write into the table.
+   void restoreZeroCopyColumns(size_t thread_id);
 
    // Run a morsel and retry it if the `restart_flag` gets set to true.
    // This is needed to defend against e.g. hash table resizes without
@@ -240,6 +259,9 @@ struct PipelineExecutor {
    bool interpreter_setup_started = false;
    /// Was the pipeline set-up started for the compiled mode?
    bool compiler_setup_started = false;
+   /// Did the SIMD split pass cut this pipeline (ROFSimd / HybridROFSimd)? Only then do the boundary sinks write
+   /// columns that the interpreter's ZeroCopyScan rebinds, so only then HybridROFSimd restores them.
+   bool simd_split = false;
 
    /// The background thread performing compilation.
    std::vector<std::thread> compilation_jobs;

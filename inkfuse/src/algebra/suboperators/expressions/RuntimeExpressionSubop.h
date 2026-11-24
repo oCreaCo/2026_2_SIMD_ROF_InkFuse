@@ -42,6 +42,9 @@ struct RuntimeExpressionSubop : public TemplatedSuboperator<RuntimeExpressionSta
 
    std::string id() const override;
 
+   /// Which expression type is evaluated.
+   ExpressionOp::ComputeNode::Type getType() const { return type; }
+
    private:
    /// Type of the runtime parameter.
    IR::TypeArc runtime_param_type;

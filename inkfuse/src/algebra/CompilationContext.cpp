@@ -45,6 +45,11 @@ void CompilationContext::compile() {
    for (auto sink : sinks) {
       sink->close(*this);
    }
+   // All loops are closed: add the epilogue statements.
+   for (auto& stmt : epilogue) {
+      builder->fct_builder.appendStmt(std::move(stmt));
+   }
+   epilogue.clear();
    // Return 0 for the time being.
    builder->fct_builder.appendStmt(IR::ReturnStmt::build(IR::ConstExpr::build(IR::UI<1>::build(0))));
    // Destroy the builders.
@@ -168,6 +173,10 @@ IR::FunctionBuilder& CompilationContext::getFctBuilder() {
 
 const OptimizationHints& CompilationContext::getOptimizationHints() const {
    return optimization_hints;
+}
+
+void CompilationContext::appendEpilogue(IR::StmtPtr stmt) {
+   epilogue.push_back(std::move(stmt));
 }
 
 CompilationContext::Builder::Builder(IR::Program& program, std::string fct_name)

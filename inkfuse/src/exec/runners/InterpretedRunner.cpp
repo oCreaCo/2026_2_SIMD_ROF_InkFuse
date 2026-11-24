@@ -47,6 +47,12 @@ InterpretedRunner::~InterpretedRunner() {
    }
 }
 
+void InterpretedRunner::restoreZeroCopyColumn(size_t thread_id) {
+   if (zero_copy_state && zero_copy_state->fuse_chunk_ptrs[thread_id] != nullptr) {
+      context.getColumn(*zero_copy_state->output_iu, thread_id).raw_data = zero_copy_state->fuse_chunk_ptrs[thread_id];
+   }
+}
+
 Suboperator::PickMorselResult InterpretedRunner::pickMorsel(size_t thread_id) {
    if (mode == ExecutionMode::ZeroCopyScan && !pick_from_source_table) {
       // If this is a suboperator interpreting a table scan, but not the first one,

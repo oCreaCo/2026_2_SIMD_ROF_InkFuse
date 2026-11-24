@@ -1,5 +1,6 @@
 #include "algebra/Aggregation.h"
 #include "algebra/ProbeCut.h"
+#include "algebra/SimdSplit.h"
 #include "algebra/suboperators/ColumnFilter.h"
 #include "algebra/suboperators/sinks/CountingSink.h"
 #include "common/Helpers.h"
@@ -10,6 +11,7 @@
 #include "storage/TableStatistics.h"
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <unistd.h>
 
 namespace inkfuse {
@@ -125,7 +127,9 @@ INSTANTIATE_TEST_CASE_P(
          PipelineExecutor::ExecutionMode::Interpreted,
          PipelineExecutor::ExecutionMode::ROF,
          PipelineExecutor::ExecutionMode::Hybrid,
-         PipelineExecutor::ExecutionMode::HybridROF)),
+         PipelineExecutor::ExecutionMode::HybridROF,
+         PipelineExecutor::ExecutionMode::ROFSimd,
+         PipelineExecutor::ExecutionMode::HybridROFSimd)),
    [](const ::testing::TestParamInfo<std::tuple<std::string, PipelineExecutor::ExecutionMode>>& info) -> std::string {
       return std::get<0>(info.param) + "_mode_" + std::to_string(static_cast<uint8_t>(std::get<1>(info.param)));
    });
@@ -178,7 +182,9 @@ INSTANTIATE_TEST_CASE_P(
    ::testing::Combine(
       ::testing::Values("q3", "q4", "q5", "q14", "q18", "q19", "q_bigjoin"),
       ::testing::Values(
-         PipelineExecutor::ExecutionMode::HybridROF),
+         PipelineExecutor::ExecutionMode::HybridROF,
+         PipelineExecutor::ExecutionMode::ROFSimd,
+         PipelineExecutor::ExecutionMode::HybridROFSimd),
       ::testing::Bool()),
    [](const ::testing::TestParamInfo<std::tuple<std::string, PipelineExecutor::ExecutionMode, bool>>& info) -> std::string {
       return std::get<0>(info.param) + "_mode_" + std::to_string(static_cast<uint8_t>(std::get<1>(info.param))) + (std::get<2>(info.param) ? "_cut" : "_fused");
@@ -253,6 +259,132 @@ const Suboperator* firstFilter(const Pipeline& pipe) {
       }
    }
    return nullptr;
+}
+
+// An estimate of a filter with the given pass rate and branches {reach, pass rate} on i.i.d. rows.
+OpEstimate filterEstimate(double pass_rate, const std::vector<std::pair<double, double>>& branches) {
+   OpEstimate est;
+   est.rows_in = 1;
+   est.rows_out = pass_rate;
+   est.known = true;
+   for (const auto& [reach, pass] : branches) {
+      est.branches.push_back({reach, pass, 2 * pass * (1 - pass)});
+   }
+   return est;
+}
+
+// Term project, Step 2: ROFSimd / HybridROFSimd with the table statistics of the test data (the cost model cuts
+// q6 p0 and q4 p1 behind the filter).
+class TPCHStep2TestT : public ::testing::TestWithParam<std::tuple<std::string, PipelineExecutor::ExecutionMode>> {
+   public:
+   static void SetUpTestCase() {
+      schema = new Schema(tpch::getTPCHSchema());
+      helpers::loadDataInto(*schema, "test/tpch/testdata", true);
+      collectStatistics(*schema);
+   }
+
+   static void TearDownTestCase() {
+      delete schema;
+      schema = nullptr;
+   }
+
+   static Schema* schema;
+};
+
+Schema* TPCHStep2TestT::schema = nullptr;
+
+TEST_P(TPCHStep2TestT, run) {
+   std::string test_name = std::get<0>(GetParam());
+   auto root = generator_map.at(test_name)(*schema);
+   auto& printer = root->printer;
+   auto control_block = std::make_shared<PipelineExecutor::QueryControlBlock>(std::move(root));
+   std::stringstream stream;
+   printer->setOstream(stream);
+   // The number keeps the generated /tmp/<name>.so apart from the other tests' (Hybrid compile threads may still be
+   // running).
+   const std::string name = test_name + "_" + std::to_string(static_cast<int>(std::get<1>(GetParam())));
+   QueryExecutor::runQuery(control_block, std::get<1>(GetParam()), name, 8);
+   EXPECT_EQ(printer->num_rows, expected_rows.at(test_name));
+}
+
+INSTANTIATE_TEST_CASE_P(
+   tpch_step2,
+   TPCHStep2TestT,
+   ::testing::Combine(
+      ::testing::Values("q1", "q3", "q4", "q5", "q6", "q14", "q18", "q19", "l_count", "q_bigjoin", "l_point"),
+      ::testing::Values(PipelineExecutor::ExecutionMode::ROFSimd, PipelineExecutor::ExecutionMode::HybridROFSimd)),
+   [](const ::testing::TestParamInfo<std::tuple<std::string, PipelineExecutor::ExecutionMode>>& info) -> std::string {
+      return std::get<0>(info.param) + "_mode_" + std::to_string(static_cast<uint8_t>(std::get<1>(info.param)));
+   });
+
+// The cut choices of the cost model with the exact filter statistics of SF10 (results/phase7/stats, i.i.d. rows).
+// Only Q6 p0 and Q4 p1 are cut (behind the filter); every other candidate stays fused. Also checks the code features
+// the pass computes.
+TEST(SimdSplitChoiceTest, choices) {
+   // (query, pipeline) -> pass rate of its first filter, branches {reach, pass rate} of the fused loop.
+   const std::map<std::pair<std::string, size_t>, std::pair<double, std::vector<std::pair<double, double>>>> sf10{
+      {{"q1", 0}, {0.985939, {{1.0, 0.985939}}}},
+      {{"q3", 1}, {0.485963, {{1.0, 0.485963}}}},
+      {{"q3", 2}, {0.539029, {{1.0, 0.539029}}}},
+      {{"q4", 0}, {0.038245, {{1.0, 0.038245}}}},
+      {{"q4", 1}, {0.632303, {{1.0, 0.632303}}}},
+      {{"q5", 4}, {0.151728, {{1.0, 0.151728}}}},
+      {{"q6", 0}, {0.018992, {{1.0, 0.151688}, {0.151688, 0.545385}, {0.082728, 0.499744}, {0.041343, 0.459380}}}},
+      {{"q14", 1}, {0.012490, {{1.0, 0.012490}}}},
+   };
+   const Schema schema = tpch::getTPCHSchema();
+   const std::map<std::pair<std::string, size_t>, size_t> expected_cuts{{{"q6", 0}, 17}, {{"q4", 1}, 7}};
+   std::map<std::pair<std::string, size_t>, SimdCutChoice> choices;
+   for (const auto& [query, generator] : generator_map) {
+      auto control_block = std::make_shared<PipelineExecutor::QueryControlBlock>(generator(schema));
+      const auto& pipes = control_block->dag.getPipelines();
+      for (size_t p = 0; p < pipes.size(); ++p) {
+         PlanEstimates estimates;
+         if (const auto stats = sf10.find({query, p}); stats != sf10.end()) {
+            estimates[firstFilter(*pipes[p])->getSourceOp()] = filterEstimate(stats->second.first, stats->second.second);
+         }
+         SimdCutChoice choice;
+         const auto cut = markSimdSplit(*pipes[p], &estimates, &choice);
+         const auto expected = expected_cuts.find({query, p});
+         if (expected == expected_cuts.end()) {
+            EXPECT_FALSE(cut.has_value()) << query << " pipeline " << p;
+         } else {
+            EXPECT_EQ(cut, std::optional<size_t>{expected->second}) << query << " pipeline " << p;
+         }
+         choices[{query, p}] = choice;
+      }
+   }
+   auto at = [&](const std::string& query, size_t p) { return choices.at({query, p}); };
+   // Boundary bytes per passing row as in the plan dumps (results/phase6/plans).
+   EXPECT_EQ(at("q6", 0).bytes, 16);
+   EXPECT_EQ(at("q1", 0).bytes, 34);
+   EXPECT_EQ(at("q4", 1).bytes, 4);
+   // No legal cut where the filter is followed by materialize_tuple (the build side of q4).
+   EXPECT_FALSE(at("q4", 0).cut.has_value());
+   // The key packing consumers that hide mispredicts.
+   EXPECT_TRUE(at("q3", 2).multi_pack);
+   EXPECT_TRUE(at("q14", 1).multi_pack);
+   EXPECT_FALSE(at("q4", 1).multi_pack);
+   EXPECT_FALSE(at("q6", 0).multi_pack);
+   // No estimate, no cut (l_point has a candidate filter but no estimate here).
+   EXPECT_FALSE(at("l_point", 0).has_stats);
+   EXPECT_FALSE(at("l_point", 0).chosen.has_value());
+}
+
+// A branch whose outcome rarely changes from one row to the next is predictable whatever its pass rate (sorted or
+// clustered rows): the same filter that is cut on i.i.d. rows stays fused.
+TEST(SimdSplitChoiceTest, clustered_rows) {
+   const Schema schema = tpch::getTPCHSchema();
+   auto control_block = std::make_shared<PipelineExecutor::QueryControlBlock>(generator_map.at("q4")(schema));
+   Pipeline& pipe = *control_block->dag.getPipelines()[1];
+   PlanEstimates estimates;
+   OpEstimate& est = estimates[firstFilter(pipe)->getSourceOp()];
+   est = filterEstimate(0.632303, {{1.0, 0.632303}});
+   est.branches[0].transitions = 0.001;
+   est.transitions = 0.001;
+   SimdCutChoice choice;
+   EXPECT_FALSE(markSimdSplit(pipe, &estimates, &choice).has_value());
+   EXPECT_TRUE(choice.has_stats);
 }
 
 // The plan estimator on statistics whose sample holds every row of the test data: the estimates are exact.

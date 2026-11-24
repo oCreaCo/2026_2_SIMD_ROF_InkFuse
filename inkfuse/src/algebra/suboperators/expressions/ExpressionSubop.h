@@ -23,6 +23,9 @@ struct ExpressionSubop : public TemplatedSuboperator<EmptyState> {
 
    std::string id() const override;
 
+   /// Which expression type is evaluated.
+   ExpressionOp::ComputeNode::Type getType() const { return type; }
+
    private:
    /// Which expression type to evaluate.
    ExpressionOp::ComputeNode::Type type;

@@ -77,6 +77,7 @@ set(SRC_CC
         "${CMAKE_SOURCE_DIR}/src/algebra/Pipeline.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/PlanEstimator.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/ProbeCut.cpp"
+        "${CMAKE_SOURCE_DIR}/src/algebra/SimdSplit.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/Print.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/Aggregation.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/AggregationMerger.cpp"
@@ -132,6 +133,7 @@ set(SRC_CC
         "${CMAKE_SOURCE_DIR}/src/codegen/Value.cpp"
         "${CMAKE_SOURCE_DIR}/src/codegen/Statement.cpp"
         "${CMAKE_SOURCE_DIR}/src/codegen/backend_c/BackendC.cpp"
+        "${CMAKE_SOURCE_DIR}/src/codegen/backend_c/SimdLoweringC.cpp"
         "${CMAKE_SOURCE_DIR}/src/codegen/backend_c/FunctionsC.cpp"
         "${CMAKE_SOURCE_DIR}/src/codegen/backend_c/ScopedWriter.cpp"
         "${CMAKE_SOURCE_DIR}/src/runtime/Runtime.cpp"
@@ -236,6 +238,10 @@ add_custom_target(inkfuse_install_runtime
     # Unpack the runtime objects
     COMMAND 
         ar --output /tmp x libinkfuse_runtime_static.a
+    # Term project, Step 2b: precompiled <immintrin.h> for JIT fragments with explicit SIMD loops.
+    # Same flags as BackendProgramC::compileJIT.
+    COMMAND
+        clang-14 -x c-header -march=native -O3 -fPIC ${CMAKE_SOURCE_DIR}/src/codegen/backend_c/SimdIntrinsics.h -o /tmp/inkfuse_simd_intrinsics.pch
     )
 
 # Add the output object files that we need to do link time optimization against
