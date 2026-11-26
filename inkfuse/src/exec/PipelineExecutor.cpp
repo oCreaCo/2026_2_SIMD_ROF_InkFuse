@@ -3,6 +3,7 @@
 #include "algebra/SimdSplit.h"
 #include "algebra/suboperators/sinks/FuseChunkSink.h"
 #include "algebra/suboperators/sources/FuseChunkSource.h"
+#include "algebra/suboperators/sources/TableScanSource.h"
 #include "exec/InterruptableJob.h"
 #include "exec/runners/InterpretedRunner.h"
 #include "runtime/MemoryRuntime.h"
@@ -52,6 +53,19 @@ void setCpuAffinity(size_t target_cpu) {
    }
 }
 
+/// Phase 8b: pin the current thread to the CPUs [first, first + count[. Processes it spawns inherit the mask.
+void setCpuRange(size_t first, size_t count) {
+   cpu_set_t cpuset;
+   CPU_ZERO(&cpuset);
+   for (size_t cpu = first; cpu < first + count; ++cpu) {
+      CPU_SET(cpu, &cpuset);
+   }
+   int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+   if (rc != 0) {
+      std::cerr << "Could not pin compile thread: " << rc << "\n";
+   }
+}
+
 void resetCpuAffinity() {
    cpu_set_t cpuset;
    std::memset(&cpuset, ~0, sizeof(cpu_set_t));
@@ -65,9 +79,42 @@ void resetCpuAffinity() {
 
 using ROFStrategy = Suboperator::OptimizationProperties::ROFStrategy;
 
+bool& hybridCompileByQueryFragments() {
+   static bool by_query_fragments = false;
+   return by_query_fragments;
+}
+
 bool& interpreterProfiling() {
    static bool profiling = false;
    return profiling;
+}
+
+void PipelineExecutor::CompileSchedule::open(size_t k, size_t first_cpu_) {
+   {
+      std::unique_lock l(lock);
+      opened = true;
+      cpus = k;
+      first_cpu = first_cpu_;
+   }
+   cv.notify_all();
+}
+
+bool PipelineExecutor::CompileSchedule::acquire(const InterruptableJob& interrupt) {
+   std::unique_lock l(lock);
+   while (!opened) {
+      if (interrupt.interruptRequested()) {
+         return false;
+      }
+      cv.wait_for(l, std::chrono::milliseconds(1));
+   }
+   if (cpus == 0) {
+      return true;
+   }
+   const size_t first = first_cpu;
+   const size_t count = cpus;
+   l.unlock();
+   setCpuRange(first, count);
+   return true;
 }
 
 PipelineExecutor::PipelineExecutor(Pipeline& pipe_, size_t num_threads, ExecutionMode mode, std::string full_name_, PipelineExecutor::QueryControlBlockArc control_block_)
@@ -78,6 +125,7 @@ PipelineExecutor::PipelineExecutor(Pipeline& pipe_, size_t num_threads, Executio
      control_block(std::move(control_block_)) {
    assert(pipe.getSubops()[0]->isSource());
    assert(pipe.getSubops().back()->isSink());
+   scan_source = dynamic_cast<TScanDriver*>(pipe.getSubops()[0].get()) != nullptr;
 }
 
 PipelineExecutor::~PipelineExecutor() noexcept {
@@ -112,7 +160,7 @@ void PipelineExecutor::preparePipeline(ExecutionMode prep_mode) {
    }
 }
 
-void PipelineExecutor::threadSwimlane(size_t thread_id, OnceBarrier& compile_prep_barrier) {
+void PipelineExecutor::threadSwimlane(size_t thread_id, OnceBarrier& compile_prep_barrier, std::atomic<bool>& warmup_exhausted) {
    // Set the CPU affinity to make sure the thread doesn't jump across cores.
    setCpuAffinity(thread_id);
    // Scope guard for memory compile_state->context and flags.
@@ -197,8 +245,24 @@ void PipelineExecutor::threadSwimlane(size_t thread_id, OnceBarrier& compile_pre
          return std::holds_alternative<Suboperator::NoMoreMorsels>(morsel);
       };
 
+      // Compile core limit: the last `reserved_compile_cores` workers share their CPUs with the compiler and wait
+      // for the code.
+      const bool reserved = scan_source && reserved_compile_cores > 0 && thread_id + reserved_compile_cores >= context->getNumThreads();
       while (!fused_ready && !terminate) {
-         terminate = timeAndRunInterpreted(thread_stats.warmup_interpreted);
+         if (reserved) {
+            // If the other workers ran out of morsels (shared by the table scan), the pipeline ends before its code
+            // is ready.
+            if (warmup_exhausted.load()) {
+               terminate = true;
+               break;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+         } else {
+            terminate = timeAndRunInterpreted(thread_stats.warmup_interpreted);
+            if (terminate) {
+               warmup_exhausted.store(true);
+            }
+         }
          if (mode == ExecutionMode::Hybrid) {
             std::unique_lock lock(compile_state[0]->compiled_lock);
             fused_ready = compile_state[0]->fused_set_up;
@@ -287,16 +351,17 @@ void PipelineExecutor::runSwimlanes() {
          }
       }};
 
+   std::atomic<bool> warmup_exhausted{false};
    std::vector<std::thread> worker_pool;
    worker_pool.reserve(num_threads - 1);
    for (size_t thread_id = 1; thread_id < num_threads; ++thread_id) {
       // Spawn #num_threads - 1 background threads and tie them to different swimlanes.
       worker_pool.emplace_back([&, thread_id]() {
-         threadSwimlane(thread_id, compile_prep_barrier);
+         threadSwimlane(thread_id, compile_prep_barrier, warmup_exhausted);
       });
    }
    // This thread runs swimlane 0. This way we don't have the thread sitting idle.
-   threadSwimlane(0, compile_prep_barrier);
+   threadSwimlane(0, compile_prep_barrier, warmup_exhausted);
    for (auto& thread : worker_pool) {
       // Wait for all swimlanes to be finished.
       thread.join();
@@ -533,7 +598,13 @@ std::vector<std::thread> PipelineExecutor::setUpFusedAsync(ExecutionMode mode) {
          // Compilation cannot be moved into the async thread if parallel compilation is disallowed.
          runner->generateC();
       }
-      return std::thread([runner = std::move(runner), state = compile_state.back(), with_parallel_codegen]() mutable {
+      // Compile core limit: the compile thread, and clang with it, runs on the reserved CPUs of the last workers.
+      // The schedule holds it until the number of reserved CPUs is known and pins it.
+      return std::thread([runner = std::move(runner), state = compile_state.back(), with_parallel_codegen, schedule = schedule]() mutable {
+         if (schedule && !schedule->acquire(state->interrupt)) {
+            // The pipeline finished before the reserved CPUs were known.
+            return;
+         }
          if (with_parallel_codegen) {
             runner->generateC();
          }

@@ -4,6 +4,7 @@
 #include "algebra/suboperators/sources/TableScanSource.h"
 #include "exec/MachineProfile.h"
 
+#include <algorithm>
 #include <chrono>
 #include <list>
 #include <thread>
@@ -99,6 +100,8 @@ StepwiseExecutor::StepwiseExecutor(PipelineExecutor::QueryControlBlockArc contro
 
 void StepwiseExecutor::prepareQuery() {
    const auto& pipes = control_block->dag.getPipelines();
+   const bool hybrid = mode == PipelineExecutor::ExecutionMode::Hybrid || mode == PipelineExecutor::ExecutionMode::HybridROF ||
+      mode == PipelineExecutor::ExecutionMode::HybridROFSimd;
    const bool step2 = mode == PipelineExecutor::ExecutionMode::ROFSimd || mode == PipelineExecutor::ExecutionMode::HybridROFSimd;
    // The modes of the term project whose compiled path is a ROF plan.
    const bool rof_plan = mode == PipelineExecutor::ExecutionMode::HybridROF || step2;
@@ -112,11 +115,19 @@ void StepwiseExecutor::prepareQuery() {
       // read the plan that runs.
       applyProbeCutRule(control_block->dag, *control_block->estimates);
    }
+   // Compile core limit: the compile jobs of all pipelines wait until the number of reserved CPUs is known.
+   std::shared_ptr<PipelineExecutor::CompileSchedule> schedule;
+   if (hybrid && hybridCompileByQueryFragments()) {
+      schedule = std::make_shared<PipelineExecutor::CompileSchedule>();
+   }
    for (size_t idx = 0; idx < pipes.size(); ++idx) {
       // Step 1: Set up the executors for the pipelines.
       const auto& pipe = pipes[idx];
       // TODO(benjamin) - run with multiple threads
       auto& executor = executors.emplace_back(*pipe, num_threads, mode, qname + "_pipe_" + std::to_string(idx), control_block);
+      if (schedule) {
+         executor.setCompileSchedule(schedule);
+      }
       // If we have to generate code, already kick off asynchronous compilation.
       // This hides compilation latency much better than kicking it off at the beginning of each pipeline.
       switch (mode) {
@@ -137,6 +148,19 @@ void StepwiseExecutor::prepareQuery() {
          default:
             break;
       }
+   }
+   if (schedule) {
+      // Compile core limit: one CPU per JIT fragment of the whole query (all compile at once). Leave at least one
+      // worker.
+      size_t k = 0;
+      for (const auto& executor : executors) {
+         k += executor.jitFragments();
+      }
+      k = std::min(k, num_threads - 1);
+      for (auto& executor : executors) {
+         executor.setReservedCompileCores(k);
+      }
+      schedule->open(k, num_threads - k);
    }
 }
 

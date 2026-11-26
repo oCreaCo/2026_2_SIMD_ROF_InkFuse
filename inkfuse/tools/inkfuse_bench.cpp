@@ -79,6 +79,8 @@ std::vector<std::pair<std::string, std::function<std::unique_ptr<Print>(const Sc
 struct Backend {
    std::string name;
    PipelineExecutor::ExecutionMode mode;
+   /// Hybrid modes: compile core limit, one reserved CPU per JIT fragment of the query (hybridCompileByQueryFragments()).
+   bool core_limit = false;
    /// Interpreted mode: record time and rows per suboperator (subops_*.csv, calibration of the pruning cost model).
    bool profile_suboperators = false;
 };
@@ -86,7 +88,7 @@ struct Backend {
 /// The Step 2 modes (ROFSimd, HybridROFSimd) run the Q19 plan with the filter split. Their decisions read the
 /// table statistics collected after loading (storage/TableStatistics.h).
 /// The names keep the suffixes of the measurement records: auto = cut chosen by the cost model,
-/// fs = Q19 filter split, agg = SIMD aggregation.
+/// fs = Q19 filter split, agg = SIMD aggregation, ccj = compile core limit.
 const std::vector<Backend> backends = {
    {"hybrid", PipelineExecutor::ExecutionMode::Hybrid},
    {"interpreted", PipelineExecutor::ExecutionMode::Interpreted},
@@ -97,9 +99,11 @@ const std::vector<Backend> backends = {
    // Step 2, and its compiled path alone (static).
    {"rof_simd_auto_fs_agg", PipelineExecutor::ExecutionMode::ROFSimd},
    {"hybrid_rof_simd_auto_fs_agg", PipelineExecutor::ExecutionMode::HybridROFSimd},
+   // Step 2 with the compile core limit.
+   {"hybrid_rof_simd_auto_fs_agg_ccj", PipelineExecutor::ExecutionMode::HybridROFSimd, true},
    // Calibration of the pruning cost model: the interpreted backend with the suboperator profile.
    // Its latency includes the profiling overhead.
-   {"interpreted_prof", PipelineExecutor::ExecutionMode::Interpreted, true},
+   {"interpreted_prof", PipelineExecutor::ExecutionMode::Interpreted, false, true},
 };
 
 }
@@ -255,6 +259,7 @@ int main(int argc, char* argv[]) {
       const std::string& backend_name = run.backend->name;
       const auto backend_mode = run.backend->mode;
       simdSplitConfig() = run.simd;
+      hybridCompileByQueryFragments() = run.backend->core_limit;
       interpreterProfiling() = run.backend->profile_suboperators;
       params.setParam("backend", backend_name);
       const auto& [q_name, query_f] = queries[k];

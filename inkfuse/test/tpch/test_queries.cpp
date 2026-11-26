@@ -235,6 +235,38 @@ TEST(ProbeCutRuleTest, by_table_size) {
    }
 }
 
+// Term project, compile core limit: Hybrid modes with one reserved CPU per JIT fragment of the query (at most
+// 7 of the 8 workers' CPUs). On the tiny test data most pipelines end before their code is ready, which exercises
+// the wake-up of the waiting workers.
+class TPCHCompileCoreLimitTestT : public TPCHQueriesTestT {};
+
+TEST_P(TPCHCompileCoreLimitTestT, run) {
+   std::string test_name = std::get<0>(GetParam());
+   auto root = generator_map.at(test_name)(*schema);
+   auto& printer = root->printer;
+   auto control_block = std::make_shared<PipelineExecutor::QueryControlBlock>(std::move(root));
+   std::stringstream stream;
+   printer->setOstream(stream);
+   hybridCompileByQueryFragments() = true;
+   // A name of its own keeps the generated /tmp/<name>.so apart from the other tests'.
+   QueryExecutor::runQuery(control_block, std::get<1>(GetParam()), test_name + "_ccq_" + std::to_string(static_cast<int>(std::get<1>(GetParam()))), 8);
+   hybridCompileByQueryFragments() = false;
+   EXPECT_EQ(printer->num_rows, expected_rows.at(test_name));
+}
+
+INSTANTIATE_TEST_CASE_P(
+   tpch_compile_core_limit,
+   TPCHCompileCoreLimitTestT,
+   ::testing::Combine(
+      ::testing::Values("q1", "q3", "q4", "q5", "q6", "q14", "q18", "q19", "l_count", "q_bigjoin", "l_point"),
+      ::testing::Values(
+         PipelineExecutor::ExecutionMode::Hybrid,
+         PipelineExecutor::ExecutionMode::HybridROF,
+         PipelineExecutor::ExecutionMode::HybridROFSimd)),
+   [](const ::testing::TestParamInfo<std::tuple<std::string, PipelineExecutor::ExecutionMode>>& info) -> std::string {
+      return std::get<0>(info.param) + "_mode_" + std::to_string(static_cast<uint8_t>(std::get<1>(info.param)));
+   });
+
 // The runtime task curve of the machine profile: between two points linear in the logarithms of size and time,
 // below the smallest table its time, above the largest proportional to the size. It is saved and loaded.
 TEST(MachineProfileTest, task_seconds) {

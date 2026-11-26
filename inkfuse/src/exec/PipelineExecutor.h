@@ -8,9 +8,12 @@
 #include "exec/InterruptableJob.h"
 #include "exec/runners/CompiledRunner.h"
 #include "exec/runners/PipelineRunner.h"
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <future>
 #include <map>
+#include <mutex>
 #include <utility>
 
 namespace inkfuse {
@@ -21,6 +24,14 @@ struct StepwiseExecutor;
 
 struct InterruptableJob;
 
+/// Term project, compile core limit: the Hybrid modes reserve one CPU per JIT fragment of the query for background
+/// compilation, k = min(all JIT fragments of the query, #workers - 1). A fragment is one single-threaded clang
+/// process, and all fragments compile at once from the start of the query.
+/// The compile threads, and the clang processes they spawn, run on the CPUs of the last k workers (a worker is
+/// pinned to the CPU of its thread id). In pipelines reading a table scan, those k workers wait instead of
+/// interpreting during the warm-up and join once the pipeline's code is ready. Other sources (e.g. HashTableSource)
+/// hand every thread its own morsels, there all workers run as before.
+bool& hybridCompileByQueryFragments();
 /// Term project: the Interpreted mode records, per interpreted suboperator of a pipeline, the calls, the input and
 /// output rows and the time over all workers (PipelineRecord::subops). Calibration of the pruning cost model; one
 /// clock read per suboperator and morsel. The other modes ignore it.
@@ -45,6 +56,24 @@ struct PipelineExecutor {
       std::shared_ptr<const PlanEstimates> estimates;
    };
    using QueryControlBlockArc = std::shared_ptr<QueryControlBlock>;
+
+   /// Compile core limit: holds the background compile jobs of one query until its reserved CPUs are known, then
+   /// pins them there. Shared with the detached compile threads.
+   struct CompileSchedule {
+      /// Called once every fragment of the query is known: the compile jobs run on the CPUs [first_cpu, first_cpu + k[.
+      /// k = 0 does not pin.
+      void open(size_t k, size_t first_cpu);
+      /// Block until `open`, then pin the calling thread to the reserved CPUs. Returns false if `interrupt` fires
+      /// first (the pipeline no longer needs the code).
+      bool acquire(const InterruptableJob& interrupt);
+
+      private:
+      std::mutex lock;
+      std::condition_variable cv;
+      bool opened = false;
+      size_t cpus = 0;
+      size_t first_cpu = 0;
+   };
 
    /// Which execution mode should be chosen for this pipeline?
    enum class ExecutionMode : uint8_t {
@@ -85,6 +114,13 @@ struct PipelineExecutor {
    /// Does not have to be called before `runPipeline`, but allows kicking
    /// off asynchronous preparation work.
    void preparePipeline(ExecutionMode prep_mode);
+
+   /// Compile core limit (hybridCompileByQueryFragments): set by StepwiseExecutor::prepareQuery. The schedule before
+   /// `preparePipeline`, the reserved cores (decided from all pipelines' fragments) before `runPipeline`.
+   void setCompileSchedule(std::shared_ptr<CompileSchedule> schedule_) { schedule = std::move(schedule_); }
+   void setReservedCompileCores(size_t k) { reserved_compile_cores = k; }
+   /// Number of JIT fragments of this pipeline.
+   size_t jitFragments() const { return compile_state.size(); }
 
    /// Statistics about the execution of a finished pipeline.
    struct PipelineStats {
@@ -198,7 +234,9 @@ struct PipelineExecutor {
    /// Execution loop for a thread. Called after preparation in `runPipeline`.
    /// @param compile_prep_barrier If we are in hybrid mode, a OnceBarrier is used
    ///            to synchronize all threads around preparation of the compiled runner.
-   void threadSwimlane(size_t thread_id, OnceBarrier& compile_prep_barrier);
+   /// @param warmup_exhausted Set once a warm-up worker ran out of morsels. Releases the workers that wait on
+   ///            a reserved compile core (Phase 8b): their pipeline ends before its code is ready.
+   void threadSwimlane(size_t thread_id, OnceBarrier& compile_prep_barrier, std::atomic<bool>& warmup_exhausted);
 
    /// Set up interpreted state in a synchronous way.
    void setUpInterpreted();
@@ -262,6 +300,14 @@ struct PipelineExecutor {
    /// Did the SIMD split pass cut this pipeline (ROFSimd / HybridROFSimd)? Only then do the boundary sinks write
    /// columns that the interpreter's ZeroCopyScan rebinds, so only then HybridROFSimd restores them.
    bool simd_split = false;
+   /// Compile core limit: CPUs reserved for compilation, decided per query from the fragments
+   /// (setReservedCompileCores). 0 without the limit.
+   size_t reserved_compile_cores = 0;
+   /// Does the pipeline read a table scan? Only then the workers on the reserved cores wait during the warm-up:
+   /// any worker can pick its morsels. Other sources (HashTableSource) hand every thread its own.
+   bool scan_source = false;
+   /// Compile core limit: shared by the pipelines of the query (nullptr: compile right away, not pinned).
+   std::shared_ptr<CompileSchedule> schedule;
 
    /// The background thread performing compilation.
    std::vector<std::thread> compilation_jobs;

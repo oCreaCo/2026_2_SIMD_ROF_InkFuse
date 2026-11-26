@@ -52,6 +52,11 @@ void InterruptableJob::interrupt() {
    write(fd_event, &update, 8);
 }
 
+bool InterruptableJob::interruptRequested() const {
+   pollfd descriptor{fd_event, POLLIN, 0};
+   return poll(&descriptor, 1, 0) > 0;
+}
+
 InterruptableJob::Change InterruptableJob::awaitChange() {
    if (fd_process == -1) {
       throw std::runtime_error("Cannot await InterruptableJob without processfd set.");

@@ -50,6 +50,9 @@ struct InterruptableJob {
    // Return whether the job finished successfully or was interrupted.
    Change getResult() const;
 
+   /// Term project (Phase 8b-2): was interrupt() called? Does not consume the event, awaitChange still sees it.
+   bool interruptRequested() const;
+
    private:
    // Result of the interruptable job.
    std::optional<Change> result;
