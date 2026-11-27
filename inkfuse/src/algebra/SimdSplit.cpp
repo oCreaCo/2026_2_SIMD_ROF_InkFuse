@@ -165,12 +165,17 @@ size_t boundaryBytes(const Pipeline& pipe, size_t cut) {
    return bytes;
 }
 
-/// Does the fused loop (up to the next ROF interval) pack two or more values into one scratch pad key behind `from`?
+/// Does the fused loop (up to the next ROF interval or the next filter) pack two or more values into one scratch pad
+/// key behind the filter scope `from`? Behind a second filter only the rows passing both filters reach the packers,
+/// and their pass rate is not in the statistics: the stall term is then left out (Q19 with the filter split).
 bool packsIntoScratchPad(const Pipeline& pipe, size_t from) {
    const auto& subops = pipe.getSubops();
    std::unordered_map<const IU*, size_t> packs;
    for (size_t k = from; k < subops.size(); ++k) {
       if (subops[k]->getOptimizationProperties().rof_strategy == ROFStrategy::BeginVectorized) {
+         break;
+      }
+      if (k > from && dynamic_cast<const ColumnFilterScope*>(subops[k].get())) {
          break;
       }
       if (!dynamic_cast<const KeyPackerSubop*>(subops[k].get())) {
@@ -219,6 +224,11 @@ std::optional<size_t> chooseCut(const Pipeline& pipe, size_t scope, const PlanEs
    return c.chosen;
 }
 
+}
+
+SimdSplitConfig& simdSplitConfig() {
+   static SimdSplitConfig config;
+   return config;
 }
 
 std::optional<size_t> markSimdSplit(Pipeline& pipe, const PlanEstimates* estimates, SimdCutChoice* choice) {

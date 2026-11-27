@@ -4,6 +4,7 @@
 #include "algebra/Filter.h"
 #include "algebra/Join.h"
 #include "algebra/Print.h"
+#include "algebra/SimdSplit.h"
 #include "algebra/TableScan.h"
 #include "common/Helpers.h"
 
@@ -1767,32 +1768,113 @@ std::unique_ptr<Print> q19(const Schema& schema) {
 
    auto l_common_or = Orify(pred_nodes_l, {scan_l_branch_1, scan_l_branch_2, scan_l_branch_3});
 
-   auto l_common_and = Andify(pred_nodes_l, {l_shipinstruct_pred, l_shipmode_pred, l_common_or});
+   std::unique_ptr<Filter> filter_l;
+   if (!simdSplitConfig().filter_split) {
+      auto l_common_and = Andify(pred_nodes_l, {l_shipinstruct_pred, l_shipmode_pred, l_common_or});
 
-   std::vector<RelAlgOpPtr> expr_l_children;
-   expr_l_children.push_back(std::move(scan_l));
-   auto expr_l_node = ExpressionOp::build(
-      std::move(expr_l_children),
-      "lineitem_filter",
-      std::vector<Node*>{l_common_and},
-      std::move(pred_nodes_l));
-   auto& expr_l_ref = *expr_l_node;
-   assert(expr_l_ref.getOutput().size() == 1);
+      std::vector<RelAlgOpPtr> expr_l_children;
+      expr_l_children.push_back(std::move(scan_l));
+      auto expr_l_node = ExpressionOp::build(
+         std::move(expr_l_children),
+         "lineitem_filter",
+         std::vector<Node*>{l_common_and},
+         std::move(pred_nodes_l));
+      auto& expr_l_ref = *expr_l_node;
+      assert(expr_l_ref.getOutput().size() == 1);
 
-   std::vector<RelAlgOpPtr> filter_l_children;
-   filter_l_children.push_back(std::move(expr_l_node));
-   std::vector<const IU*> filter_l_redefined{
-      scan_l_ref.getOutput()[0],
-      scan_l_ref.getOutput()[2],
-      // l_shipinstruct and l_shipmode are no longer needed
-      scan_l_ref.getOutput()[4],
-      scan_l_ref.getOutput()[5],
-   };
-   auto filter_l = Filter::build(
-      std::move(filter_l_children),
-      "filter_l",
-      std::move(filter_l_redefined),
-      *expr_l_ref.getOutput()[0]);
+      std::vector<RelAlgOpPtr> filter_l_children;
+      filter_l_children.push_back(std::move(expr_l_node));
+      std::vector<const IU*> filter_l_redefined{
+         scan_l_ref.getOutput()[0],
+         scan_l_ref.getOutput()[2],
+         // l_shipinstruct and l_shipmode are no longer needed
+         scan_l_ref.getOutput()[4],
+         scan_l_ref.getOutput()[5],
+      };
+      filter_l = Filter::build(
+         std::move(filter_l_children),
+         "filter_l",
+         std::move(filter_l_redefined),
+         *expr_l_ref.getOutput()[0]);
+   } else {
+      // Term project (Step 2, filter split): the same conjunction as two filters. First the numeric
+      // l_quantity filter, then the string predicates on the rows that passed it.
+      std::vector<ExpressionOp::NodePtr> pred_nodes_q;
+      auto q_quantity_ref = pred_nodes_q.emplace_back(std::make_unique<IURefNode>(
+                                                         scan_l_ref.getOutput()[getScanIndex("l_quantity", cols_l)]))
+                               .get();
+      auto q_or = Orify(pred_nodes_q,
+                        {
+                           build_lineitem_branch(pred_nodes_q, q_quantity_ref, {1, 11}),
+                           build_lineitem_branch(pred_nodes_q, q_quantity_ref, {10, 20}),
+                           build_lineitem_branch(pred_nodes_q, q_quantity_ref, {20, 30}),
+                        });
+      std::vector<RelAlgOpPtr> expr_q_children;
+      expr_q_children.push_back(std::move(scan_l));
+      auto expr_q_node = ExpressionOp::build(
+         std::move(expr_q_children),
+         "lineitem_filter_quantity",
+         std::vector<Node*>{q_or},
+         std::move(pred_nodes_q));
+      auto& expr_q_ref = *expr_q_node;
+
+      std::vector<RelAlgOpPtr> filter_q_children;
+      filter_q_children.push_back(std::move(expr_q_node));
+      // Keep all scanned columns: the string filter still needs l_shipmode and l_shipinstruct.
+      std::vector<const IU*> filter_q_redefined{
+         scan_l_ref.getOutput()[0],
+         scan_l_ref.getOutput()[1],
+         scan_l_ref.getOutput()[2],
+         scan_l_ref.getOutput()[3],
+         scan_l_ref.getOutput()[4],
+         scan_l_ref.getOutput()[5],
+      };
+      auto filter_q = Filter::build(
+         std::move(filter_q_children),
+         "filter_l_quantity",
+         std::move(filter_q_redefined),
+         *expr_q_ref.getOutput()[0]);
+      auto& filter_q_ref = *filter_q;
+
+      std::vector<ExpressionOp::NodePtr> pred_nodes_s;
+      auto s_shipmode_ref = pred_nodes_s.emplace_back(std::make_unique<IURefNode>(filter_q_ref.getOutput()[1])).get();
+      auto s_shipinstruct_ref = pred_nodes_s.emplace_back(std::make_unique<IURefNode>(filter_q_ref.getOutput()[3])).get();
+      auto s_shipinstruct_pred = pred_nodes_s.emplace_back(
+                                                std::make_unique<ComputeNode>(
+                                                   ComputeNode::Type::StrEquals,
+                                                   IR::StringVal::build("DELIVER IN PERSON"),
+                                                   s_shipinstruct_ref))
+                                    .get();
+      auto s_shipmode_pred = pred_nodes_s.emplace_back(
+                                            std::make_unique<ComputeNode>(
+                                               ComputeNode::Type::InList,
+                                               IR::StringList::build({"AIR", "AIR REG"}),
+                                               s_shipmode_ref))
+                                .get();
+      auto s_and = Andify(pred_nodes_s, {s_shipinstruct_pred, s_shipmode_pred});
+      std::vector<RelAlgOpPtr> expr_s_children;
+      expr_s_children.push_back(std::move(filter_q));
+      auto expr_s_node = ExpressionOp::build(
+         std::move(expr_s_children),
+         "lineitem_filter_strings",
+         std::vector<Node*>{s_and},
+         std::move(pred_nodes_s));
+      auto& expr_s_ref = *expr_s_node;
+
+      std::vector<RelAlgOpPtr> filter_l_children;
+      filter_l_children.push_back(std::move(expr_s_node));
+      std::vector<const IU*> filter_l_redefined{
+         filter_q_ref.getOutput()[0],
+         filter_q_ref.getOutput()[2],
+         filter_q_ref.getOutput()[4],
+         filter_q_ref.getOutput()[5],
+      };
+      filter_l = Filter::build(
+         std::move(filter_l_children),
+         "filter_l",
+         std::move(filter_l_redefined),
+         *expr_s_ref.getOutput()[0]);
+   }
    auto& filter_l_ref = *filter_l;
    assert(filter_l->getOutput().size() == 4);
 

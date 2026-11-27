@@ -1,4 +1,5 @@
 #include "algebra/Print.h"
+#include "algebra/SimdSplit.h"
 #include "common/Helpers.h"
 #include "common/TPCH.h"
 #include "exec/QueryExecutor.h"
@@ -110,6 +111,10 @@ int main(int argc, char* argv[]) {
    size_t thread_count = 1;
    PipelineExecutor::ExecutionMode default_mode = PipelineExecutor::ExecutionMode::Hybrid;
    auto parse_mode = [](std::string str) -> std::optional<PipelineExecutor::ExecutionMode> {
+      // Term project, Step 2: ROFSimd and HybridROFSimd run the Q19 plan with the filter split. The other modes keep
+      // the original plan.
+      simdSplitConfig() = SimdSplitConfig{};
+      simdSplitConfig().filter_split = str == "ROFSimd" || str == "HybridROFSimd";
       if (str == "Compiled") {
          return PipelineExecutor::ExecutionMode::Fused;
       } else if (str == "Interpreted") {

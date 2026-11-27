@@ -274,7 +274,7 @@ OpEstimate filterEstimate(double pass_rate, const std::vector<std::pair<double, 
 }
 
 // Term project, Step 2: ROFSimd / HybridROFSimd with the table statistics of the test data (the cost model cuts
-// q6 p0 and q4 p1 behind the filter).
+// q6 p0 and q4 p1 behind the filter) and the Q19 plan with the filter split.
 class TPCHStep2TestT : public ::testing::TestWithParam<std::tuple<std::string, PipelineExecutor::ExecutionMode>> {
    public:
    static void SetUpTestCase() {
@@ -295,6 +295,8 @@ Schema* TPCHStep2TestT::schema = nullptr;
 
 TEST_P(TPCHStep2TestT, run) {
    std::string test_name = std::get<0>(GetParam());
+   simdSplitConfig() = SimdSplitConfig{};
+   simdSplitConfig().filter_split = true;
    auto root = generator_map.at(test_name)(*schema);
    auto& printer = root->printer;
    auto control_block = std::make_shared<PipelineExecutor::QueryControlBlock>(std::move(root));
@@ -304,6 +306,7 @@ TEST_P(TPCHStep2TestT, run) {
    // running).
    const std::string name = test_name + "_" + std::to_string(static_cast<int>(std::get<1>(GetParam())));
    QueryExecutor::runQuery(control_block, std::get<1>(GetParam()), name, 8);
+   simdSplitConfig() = SimdSplitConfig{};
    EXPECT_EQ(printer->num_rows, expected_rows.at(test_name));
 }
 

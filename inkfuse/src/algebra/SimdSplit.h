@@ -9,6 +9,16 @@ namespace inkfuse {
 
 struct Pipeline;
 
+/// Configuration of the ROFSimd / HybridROFSimd modes (term project, Step 2): the SIMD split with the cut chosen by
+/// the cost model and lowered to AVX-512, and the Q19 filter split.
+struct SimdSplitConfig {
+   /// Q19 plan variant: split the lineitem filter into a numeric filter (l_quantity) followed by
+   /// a string filter (l_shipinstruct, l_shipmode). The string predicates then only run on the rows that
+   /// pass the numeric one, and the numeric filter can be cut by the SIMD split pass.
+   /// The tools set it for the Step 2 modes; the other modes keep the original plan.
+   bool filter_split = false;
+};
+
 /// Cost model that chooses the SIMD cut of a pipeline. All terms are cycles per input row of the pipeline.
 /// The data dependent inputs are the estimates of the pipeline's first filter (PlanEstimator: pass rate and the
 /// branches of the fused loop, from the table statistics). Without them (no statistics, or a predicate the sample
@@ -18,7 +28,8 @@ struct Pipeline;
 ///   b(q, t) = miss rate of a branch with pass rate q whose outcome changes between two consecutive rows with
 ///   rate t (MachineProfile::branchMissRate), P = cycles per mispredict (branch_miss_cycles).
 /// - H = pass_rate * c_stlf (stlf_cycles_per_passing_row) if the fused loop packs two or more values into one
-///   scratch pad key after the filter.
+///   scratch pad key after the filter
+///   (before any further filter).
 ///   The packed key is read back as a whole, store-to-load forwarding fails, and this stall hides the
 ///   mispredicts: the fused loop costs about max(H, S_fused) instead of H + S_fused.
 /// - gain = max(H, S_fused) - H - c_boundary * pass_rate * bytes   (compaction removes the branches;
@@ -42,6 +53,10 @@ struct SimdCutChoice {
    /// Cycles per row the gain must exceed: a margin for the model's error, not a property of the machine.
    static constexpr double min_gain = 1.0;
 };
+
+/// Process-wide configuration of the ROFSimd modes. A benchmark knob: tools set it before running
+/// a query, the executor reads it when setting up a pipeline.
+SimdSplitConfig& simdSplitConfig();
 
 /// SIMD split pass (term project, Step 2). ROF's SIMD rule adapted to InkFuse: if a table scan
 /// pipeline starts with a prefix of SIMD-able predicates that ends in a filter, start a new JIT

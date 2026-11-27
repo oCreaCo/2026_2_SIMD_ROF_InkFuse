@@ -1,4 +1,5 @@
 #include "PerfEvent.hpp"
+#include "algebra/SimdSplit.h"
 #include "common/Helpers.h"
 #include "common/TPCH.h"
 #include "exec/Calibration.h"
@@ -82,9 +83,10 @@ struct Backend {
    bool profile_suboperators = false;
 };
 
-/// The decisions of the Step 2 modes (ROFSimd, HybridROFSimd) read the table statistics collected after loading
-/// (storage/TableStatistics.h).
-/// The names keep the suffixes of the measurement records: auto = cut chosen by the cost model.
+/// The Step 2 modes (ROFSimd, HybridROFSimd) run the Q19 plan with the filter split. Their decisions read the
+/// table statistics collected after loading (storage/TableStatistics.h).
+/// The names keep the suffixes of the measurement records: auto = cut chosen by the cost model,
+/// fs = Q19 filter split.
 const std::vector<Backend> backends = {
    {"hybrid", PipelineExecutor::ExecutionMode::Hybrid},
    {"interpreted", PipelineExecutor::ExecutionMode::Interpreted},
@@ -93,8 +95,8 @@ const std::vector<Backend> backends = {
    // Step 1.
    {"hybrid_rof", PipelineExecutor::ExecutionMode::HybridROF},
    // Step 2, and its compiled path alone (static).
-   {"rof_simd_auto", PipelineExecutor::ExecutionMode::ROFSimd},
-   {"hybrid_rof_simd_auto", PipelineExecutor::ExecutionMode::HybridROFSimd},
+   {"rof_simd_auto_fs", PipelineExecutor::ExecutionMode::ROFSimd},
+   {"hybrid_rof_simd_auto_fs", PipelineExecutor::ExecutionMode::HybridROFSimd},
    // Calibration of the pruning cost model: the interpreted backend with the suboperator profile.
    // Its latency includes the profiling overhead.
    {"interpreted_prof", PipelineExecutor::ExecutionMode::Interpreted, true},
@@ -198,6 +200,7 @@ int main(int argc, char* argv[]) {
    /// State of one backend over the whole benchmark.
    struct BackendRun {
       const Backend* backend;
+      SimdSplitConfig simd;
       // Measurements. Pairs of (total_time <milliseconds>, compilation_stalled <microseconds>).
       // Term project (Phase 9): total_time keeps microseconds (fractional ms) for the short SF1 queries.
       std::vector<std::vector<std::pair<double, size_t>>> measurements;
@@ -208,8 +211,12 @@ int main(int argc, char* argv[]) {
    };
 
    auto set_up = [&](const Backend& backend) {
-      BackendRun run{&backend, std::vector<std::vector<std::pair<double, size_t>>>(queries.size())};
+      BackendRun run{&backend, SimdSplitConfig{}, std::vector<std::vector<std::pair<double, size_t>>>(queries.size())};
       const auto backend_mode = backend.mode;
+      if (backend_mode == PipelineExecutor::ExecutionMode::ROFSimd || backend_mode == PipelineExecutor::ExecutionMode::HybridROFSimd) {
+         // Step 2: the Q19 filter split.
+         run.simd.filter_split = true;
+      }
       if (!perf_events) {
          const std::string p_name = "pipelines_inkfuse_" + backend.name + "_" + sf + ".csv";
          run.pipeline_outfile.open(p_name);
@@ -247,6 +254,7 @@ int main(int argc, char* argv[]) {
    auto run_one = [&](BackendRun& run, size_t k, int32_t rep, size_t run_id) {
       const std::string& backend_name = run.backend->name;
       const auto backend_mode = run.backend->mode;
+      simdSplitConfig() = run.simd;
       interpreterProfiling() = run.backend->profile_suboperators;
       params.setParam("backend", backend_name);
       const auto& [q_name, query_f] = queries[k];

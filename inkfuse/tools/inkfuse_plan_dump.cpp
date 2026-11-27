@@ -29,6 +29,7 @@
 DEFINE_string(queries, "q6,q19", "comma separated TPC-H queries");
 DEFINE_string(out, "plan_dump", "output directory for the generated C fragments");
 DEFINE_bool(rof_fragments, false, "instead of simulating cuts, list the JIT fragments of the existing ROF backend and their boundary sinks");
+DEFINE_bool(filter_split, false, "build the Q19 plan with the lineitem filter split (numeric filter in front of the string filter)");
 DEFINE_string(data, "", "directory with the .tbl files: load them and collect the table statistics");
 DEFINE_int32(sample_runs, 128, "with -data: runs of the statistics sample per relation");
 DEFINE_int32(sample_run_length, 32, "with -data: consecutive rows per run of the statistics sample");
@@ -216,6 +217,7 @@ void dumpEstimates(const std::string& q, PipelineExecutor::QueryControlBlock& co
 int main(int argc, char* argv[]) {
    gflags::ParseCommandLineFlags(&argc, &argv, true);
    std::filesystem::create_directories(FLAGS_out);
+   simdSplitConfig().filter_split = FLAGS_filter_split;
    if (!FLAGS_machine_profile.empty()) {
       machineProfile() = MachineProfile::load(FLAGS_machine_profile);
    }
