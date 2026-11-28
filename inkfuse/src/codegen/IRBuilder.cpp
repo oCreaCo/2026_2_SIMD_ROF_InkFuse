@@ -99,6 +99,7 @@ While & While::operator=(While&& other) noexcept
    finished = other.finished;
    force_vectorize = other.force_vectorize;
    explicit_simd = other.explicit_simd;
+   simd_agg_groups = other.simd_agg_groups;
    other.finished = true;
    return *this;
 }
@@ -116,6 +117,7 @@ void While::End()
    auto while_stmt = std::make_unique<WhileStmt>(std::move(expr), std::move(body));
    while_stmt->force_vectorize = force_vectorize;
    while_stmt->explicit_simd = explicit_simd;
+   while_stmt->simd_agg_groups = simd_agg_groups;
    StmtPtr stmt = std::move(while_stmt);
    // Add it as the first one to the original builder.
    builder->appendStmt(std::move(stmt));

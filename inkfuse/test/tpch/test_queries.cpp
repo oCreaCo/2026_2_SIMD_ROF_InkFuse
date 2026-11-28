@@ -10,6 +10,7 @@
 #include "gtest/gtest.h"
 #include "storage/TableStatistics.h"
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <unistd.h>
@@ -274,7 +275,8 @@ OpEstimate filterEstimate(double pass_rate, const std::vector<std::pair<double, 
 }
 
 // Term project, Step 2: ROFSimd / HybridROFSimd with the table statistics of the test data (the cost model cuts
-// q6 p0 and q4 p1 behind the filter) and the Q19 plan with the filter split.
+// q6 p0 and q4 p1 behind the filter, the aggregation of q1 p0 is lowered to SIMD) and the Q19 plan with the filter
+// split.
 class TPCHStep2TestT : public ::testing::TestWithParam<std::tuple<std::string, PipelineExecutor::ExecutionMode>> {
    public:
    static void SetUpTestCase() {
@@ -308,6 +310,21 @@ TEST_P(TPCHStep2TestT, run) {
    QueryExecutor::runQuery(control_block, std::get<1>(GetParam()), name, 8);
    simdSplitConfig() = SimdSplitConfig{};
    EXPECT_EQ(printer->num_rows, expected_rows.at(test_name));
+   if (test_name == "q1" && std::get<1>(GetParam()) == PipelineExecutor::ExecutionMode::ROFSimd) {
+      // The aggregation of q1 p0 is lowered: the generated C of its JIT fragment holds the group masks.
+      size_t found = 0;
+      for (const auto& entry : std::filesystem::directory_iterator("/tmp")) {
+         const std::string file = entry.path().filename().string();
+         if (file.rfind(name + "_pipe_0_", 0) == 0 && entry.path().extension() == ".c") {
+            std::ifstream in(entry.path());
+            const std::string code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            EXPECT_NE(code.find("simd_agg_m0 = _mm512_mask_cmpeq_epi64_mask"), std::string::npos) << file;
+            EXPECT_EQ(code.find("SIMD aggregation not applied"), std::string::npos) << file;
+            found++;
+         }
+      }
+      EXPECT_EQ(found, 1);
+   }
 }
 
 INSTANTIATE_TEST_CASE_P(

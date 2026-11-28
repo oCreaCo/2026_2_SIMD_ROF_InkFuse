@@ -21,6 +21,10 @@ struct Aggregation : public RelAlgOp {
    size_t maxGroupsFromKeyWidth() const;
    /// Bytes of one hash table entry (key and aggregate state).
    size_t entryBytes() const { return key_size + payload_size; }
+   /// Term project (SIMD aggregation): bytes of the packed group key if the aggregation uses a simple-key hash
+   /// table and packs its key, 0 otherwise (no key, a complex key, or a single key column: that one is handed to
+   /// the hash table as it is, a form the SIMD lowering does not handle).
+   size_t simpleKeyBytes() const { return requires_complex_ht || group_by.size() < 2 ? 0 : key_size; }
 
    private:
    /// Plan the aggregation by splitting it into granules.

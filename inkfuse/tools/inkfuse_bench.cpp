@@ -86,7 +86,7 @@ struct Backend {
 /// The Step 2 modes (ROFSimd, HybridROFSimd) run the Q19 plan with the filter split. Their decisions read the
 /// table statistics collected after loading (storage/TableStatistics.h).
 /// The names keep the suffixes of the measurement records: auto = cut chosen by the cost model,
-/// fs = Q19 filter split.
+/// fs = Q19 filter split, agg = SIMD aggregation.
 const std::vector<Backend> backends = {
    {"hybrid", PipelineExecutor::ExecutionMode::Hybrid},
    {"interpreted", PipelineExecutor::ExecutionMode::Interpreted},
@@ -95,8 +95,8 @@ const std::vector<Backend> backends = {
    // Step 1.
    {"hybrid_rof", PipelineExecutor::ExecutionMode::HybridROF},
    // Step 2, and its compiled path alone (static).
-   {"rof_simd_auto_fs", PipelineExecutor::ExecutionMode::ROFSimd},
-   {"hybrid_rof_simd_auto_fs", PipelineExecutor::ExecutionMode::HybridROFSimd},
+   {"rof_simd_auto_fs_agg", PipelineExecutor::ExecutionMode::ROFSimd},
+   {"hybrid_rof_simd_auto_fs_agg", PipelineExecutor::ExecutionMode::HybridROFSimd},
    // Calibration of the pruning cost model: the interpreted backend with the suboperator profile.
    // Its latency includes the profiling overhead.
    {"interpreted_prof", PipelineExecutor::ExecutionMode::Interpreted, true},

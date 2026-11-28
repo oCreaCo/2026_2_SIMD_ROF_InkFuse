@@ -74,6 +74,9 @@ struct LoopDriver : public TemplatedSuboperator<LoopDriverState> {
       if (context.getOptimizationHints().explicit_simd_loop) {
          this->opt_while->explicitSimd();
       }
+      if (context.getOptimizationHints().simd_agg_groups) {
+         this->opt_while->simdAgg(context.getOptimizationHints().simd_agg_groups);
+      }
       {
          // Generate code for downstream consumers.
          context.notifyIUsReady(*this);

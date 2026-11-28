@@ -138,6 +138,7 @@ void dumpFragment(const Pipeline& pipe, size_t start, size_t end, const std::str
 /// and the decisions the Step 1 and Step 2 modes take with them:
 ///   probe <query> <pipeline> <bytes of the join's hash table> <1: the probe stays cut, 0: not>   (every hash join probe)
 ///   split <query> <pipeline> <cut position or -> <S_fused> <H> <gain>   (pipelines with a legal cut)
+///   simdagg <query> <pipeline> <groups in registers>                                          (SIMD aggregation)
 void dumpEstimates(const std::string& q, PipelineExecutor::QueryControlBlock& control_block) {
    const auto start = std::chrono::steady_clock::now();
    const PlanEstimates estimates = estimatePlan(*control_block.root);
@@ -209,6 +210,9 @@ void dumpEstimates(const std::string& q, PipelineExecutor::QueryControlBlock& co
          auto opt = [](const auto& v) { return v ? std::to_string(*v) : std::string("-"); };
          std::cout << "split " << q << " " << p << " " << opt(cut) << " " << choice.s_fused << " " << choice.h << " " << opt(choice.gain) << "\n";
       }
+      if (const size_t groups = simdAggGroups(*pipes[p], &estimates)) {
+         std::cout << "simdagg " << q << " " << p << " " << groups << "\n";
+      }
    }
 }
 
@@ -267,10 +271,15 @@ int main(int argc, char* argv[]) {
             // Same interval logic and hints as PipelineExecutor::setUpFusedAsync (ROF / ROFSimd branch). The ROFSimd
             // backend compiles the probe section too (JIT | JIT at the lookup), the ROF backend has an AOT probe.
             bool simd_split = false;
+            size_t simd_agg_groups = 0;
             if (FLAGS_simd_splits) {
                SimdCutChoice choice;
                const auto split = markSimdSplit(*pipes[p], &estimates, &choice);
                simd_split = split.has_value();
+               simd_agg_groups = simdAggGroups(pipe, &estimates);
+               if (simd_agg_groups) {
+                  std::cout << "  SIMD aggregation: " << simd_agg_groups << " groups\n";
+               }
                std::cout << "  SIMD split: " << (split ? std::to_string(*split) + " (" + pipe.getSubops()[*split]->id() + ")" : "none") << "\n";
                if (choice.cut) {
                   auto opt = [](const auto& v) { return v ? std::to_string(*v) : std::string("-"); };
@@ -322,6 +331,7 @@ int main(int argc, char* argv[]) {
                   hints.sink_local_counter = simd_split;
                   hints.force_vectorize_loop = e0 < subops.size() && subops[e0]->getOptimizationProperties().rof_strategy == ROFStrategy::SplitJIT;
                   hints.explicit_simd_loop = hints.force_vectorize_loop;
+                  hints.simd_agg_groups = simd_agg_groups;
                   dumpFragment(pipe, s0, e0, "simd_" + q + "_p" + std::to_string(p) + "_" + std::to_string(s0) + "_" + std::to_string(e0), hints);
                }
             }

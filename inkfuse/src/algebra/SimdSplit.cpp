@@ -1,4 +1,5 @@
 #include "algebra/SimdSplit.h"
+#include "algebra/Aggregation.h"
 #include "algebra/Pipeline.h"
 #include "algebra/suboperators/ColumnFilter.h"
 #include "algebra/suboperators/RuntimeFunctionSubop.h"
@@ -11,6 +12,7 @@
 #include "codegen/Type.h"
 #include "exec/MachineProfile.h"
 #include <algorithm>
+#include <cmath>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -229,6 +231,21 @@ std::optional<size_t> chooseCut(const Pipeline& pipe, size_t scope, const PlanEs
 SimdSplitConfig& simdSplitConfig() {
    static SimdSplitConfig config;
    return config;
+}
+
+size_t simdAggGroups(const Pipeline& pipe, const PlanEstimates* estimates) {
+   const auto& subops = pipe.getSubops();
+   // The aggregation's suboperators end the pipeline that feeds it.
+   const auto* agg = subops.empty() ? nullptr : dynamic_cast<const Aggregation*>(subops.back()->getSourceOp());
+   if (!agg || !estimates || agg->simpleKeyBytes() == 0 || agg->simpleKeyBytes() > 8) {
+      return 0;
+   }
+   const auto it = estimates->find(agg);
+   if (it == estimates->end() || !it->second.known) {
+      return 0;
+   }
+   const double groups = std::ceil(it->second.rows_out);
+   return groups <= static_cast<double>(simdSplitConfig().simd_agg_max_groups) ? static_cast<size_t>(groups) : 0;
 }
 
 std::optional<size_t> markSimdSplit(Pipeline& pipe, const PlanEstimates* estimates, SimdCutChoice* choice) {

@@ -113,6 +113,9 @@ struct WhileStmt : public Stmt {
    /// The C backend emits an AVX-512 version of this loop in front of the scalar one if it supports every
    /// statement in the body, otherwise only the scalar loop (term project, Step 2b). See BackendC.
    bool explicit_simd = false;
+   /// SIMD aggregation (Phase 9): the C backend emits an AVX-512 version of this loop that keeps up to this many
+   /// aggregation groups in registers if the body matches the supported pattern (0: off). See lowerSimdAggWhile.
+   size_t simd_agg_groups = 0;
 };
 
 /// Statement visitor utility.

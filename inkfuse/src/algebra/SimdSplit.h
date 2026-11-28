@@ -10,13 +10,16 @@ namespace inkfuse {
 struct Pipeline;
 
 /// Configuration of the ROFSimd / HybridROFSimd modes (term project, Step 2): the SIMD split with the cut chosen by
-/// the cost model and lowered to AVX-512, and the Q19 filter split.
+/// the cost model and lowered to AVX-512, the SIMD aggregation and the Q19 filter split.
 struct SimdSplitConfig {
    /// Q19 plan variant: split the lineitem filter into a numeric filter (l_quantity) followed by
    /// a string filter (l_shipinstruct, l_shipmode). The string predicates then only run on the rows that
    /// pass the numeric one, and the numeric filter can be cut by the SIMD split pass.
    /// The tools set it for the Step 2 modes; the other modes keep the original plan.
    bool filter_split = false;
+   /// SIMD aggregation: the hash aggregation of a JIT fragment is lowered to AVX-512 if its estimated group count
+   /// is at most `simd_agg_max_groups` (see simdAggGroups, lowerSimdAggWhile).
+   size_t simd_agg_max_groups = 8;
 };
 
 /// Cost model that chooses the SIMD cut of a pipeline. All terms are cycles per input row of the pipeline.
@@ -79,6 +82,12 @@ SimdSplitConfig& simdSplitConfig();
 /// @param choice if set, receives the cost-model terms.
 /// @return the index of the marked suboperator, if any.
 std::optional<size_t> markSimdSplit(Pipeline& pipe, const PlanEstimates* estimates, SimdCutChoice* choice = nullptr);
+
+/// SIMD aggregation (term project, Step 2): the number of groups to keep in registers for the hash aggregation that
+/// `pipe` feeds, 0 if the SIMD aggregation does not apply. It applies if the aggregation packs its group key into
+/// a simple key of at most 8 bytes and its estimated group count is at most `simd_agg_max_groups`. A wrong count is
+/// not a wrong result: rows of further groups take the scalar path of the generated code.
+size_t simdAggGroups(const Pipeline& pipe, const PlanEstimates* estimates);
 
 }
 

@@ -67,6 +67,8 @@ struct While {
    void forceVectorize() { force_vectorize = true; }
    // Ask the C backend to lower this loop to SIMD intrinsics (see WhileStmt::explicit_simd).
    void explicitSimd() { explicit_simd = true; }
+   // Ask the C backend to lower this loop's hash aggregation to SIMD (see WhileStmt::simd_agg_groups).
+   void simdAgg(size_t groups) { simd_agg_groups = groups; }
 
    // Destructor. Ends statement if not done yet.
    ~While();
@@ -90,6 +92,8 @@ struct While {
    bool force_vectorize = false;
    /// See `explicitSimd`.
    bool explicit_simd = false;
+   /// See `simdAgg`.
+   size_t simd_agg_groups = 0;
 };
 
 struct FunctionBuilder {

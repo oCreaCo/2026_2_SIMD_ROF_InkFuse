@@ -511,6 +511,10 @@ std::vector<std::thread> PipelineExecutor::setUpFusedAsync(ExecutionMode mode) {
       fragment_hints.force_vectorize_loop = predicate_fragment;
       // Lower the predicate fragment's loop to AVX-512 intrinsics.
       fragment_hints.explicit_simd_loop = predicate_fragment;
+      // SIMD aggregation in the JIT fragments of pipelines whose aggregation has few groups.
+      if (mode == ExecutionMode::ROFSimd) {
+         fragment_hints.simd_agg_groups = simdAggGroups(pipe, estimates);
+      }
       // Instrumentation: compilation time includes repiping and C generation.
       const auto compile_start = std::chrono::steady_clock::now();
       auto repiped = pipe.repipeRequired(start, end);

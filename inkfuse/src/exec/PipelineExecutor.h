@@ -63,8 +63,8 @@ struct PipelineExecutor {
       /// ..) instead of JIT | AOT probe | JIT. Term project, Step 1.
       HybridROF,
       /// Like the compiled path of HybridROF, and with the SIMD split (table scan pipelines with SIMD-able
-      /// predicates are additionally cut at the first filter where the cost model says so, JIT·SIMD | JIT). The
-      /// decisions read the table statistics. Term project, Step 2.
+      /// predicates are additionally cut at the first filter where the cost model says so, JIT·SIMD | JIT) and
+      /// the SIMD aggregation. The decisions read the table statistics. Term project, Step 2.
       ROFSimd,
       /// Like HybridROF, but the compiled path runs the ROFSimd plan. Term project, Step 2.
       HybridROFSimd,

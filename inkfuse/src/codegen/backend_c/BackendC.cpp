@@ -24,7 +24,7 @@ constexpr const char* SIMD_INTRINSICS_PCH = "/tmp/inkfuse_simd_intrinsics.pch";
 bool containsExplicitSimdLoop(const IR::Block& block) {
    for (const auto& stmt : block.statements) {
       if (auto loop = dynamic_cast<const IR::WhileStmt*>(stmt.get())) {
-         if (loop->explicit_simd || containsExplicitSimdLoop(*loop->while_block)) {
+         if (loop->explicit_simd || loop->simd_agg_groups || containsExplicitSimdLoop(*loop->while_block)) {
             return true;
          }
       } else if (auto if_stmt = dynamic_cast<const IR::IfStmt*>(stmt.get())) {
@@ -444,6 +444,35 @@ void BackendC::compileStatement(const IR::Stmt& statement, ScopedWriter& writer)
             simd_loop = lowerSimdWhile(stmt, &failure);
             if (!simd_loop) {
                writer.stmt(false).stream() << "// Step 2b: explicit SIMD lowering not applied: " << failure;
+            }
+         } else if (stmt.simd_agg_groups) {
+            // Phase 9: SIMD aggregation. The scalar statements of one row are replayed for rows of unknown groups.
+            ScopedWriter row_writer;
+            const auto& body = stmt.while_block->statements;
+            for (size_t k = 0; k + 1 < body.size(); ++k) {
+               compileStatement(*body[k], row_writer);
+            }
+            std::vector<std::string> row;
+            std::istringstream row_stream(row_writer.str());
+            for (std::string line; std::getline(row_stream, line);) {
+               row.push_back(line);
+            }
+            auto expr_c = [](const IR::Expr& expr) {
+               ScopedWriter expr_writer;
+               {
+                  auto expr_stmt = expr_writer.stmt(false);
+                  compileExpression(expr, expr_stmt);
+               }
+               std::string str = expr_writer.str();
+               while (!str.empty() && str.back() == '\n') {
+                  str.pop_back();
+               }
+               return str;
+            };
+            std::string failure;
+            simd_loop = lowerSimdAggWhile(stmt, stmt.simd_agg_groups, expr_c, row, &failure);
+            if (!simd_loop) {
+               writer.stmt(false).stream() << "// Phase 9: SIMD aggregation not applied: " << failure;
             }
          }
          if (simd_loop) {

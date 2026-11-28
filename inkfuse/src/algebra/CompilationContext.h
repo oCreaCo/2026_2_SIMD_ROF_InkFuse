@@ -44,6 +44,10 @@ struct OptimizationHints {
    /// The C backend lowers the driving loop to AVX-512 intrinsics if every statement in it is supported
    /// (term project, Step 2b). Only enabled for the predicate fragment cut by the SIMD split pass.
    bool explicit_simd_loop = false;
+   /// SIMD aggregation (term project, Phase 9): the C backend lowers a driving loop that ends in a simple-key
+   /// hash aggregation to AVX-512 with up to this many groups in registers (0: off). Set from the estimated
+   /// group count for the JIT fragments of the ROFSimd mode (simdAggGroups).
+   size_t simd_agg_groups = 0;
 };
 
 /// Context for compiling a single pipeline.
