@@ -64,6 +64,11 @@ void resetCpuAffinity() {
 
 using ROFStrategy = Suboperator::OptimizationProperties::ROFStrategy;
 
+bool& interpreterProfiling() {
+   static bool profiling = false;
+   return profiling;
+}
+
 PipelineExecutor::PipelineExecutor(Pipeline& pipe_, size_t num_threads, ExecutionMode mode, std::string full_name_, PipelineExecutor::QueryControlBlockArc control_block_)
    : context(std::make_shared<ExecutionContext>(pipe_, num_threads)),
      pipe(pipe_),
@@ -114,6 +119,25 @@ void PipelineExecutor::threadSwimlane(size_t thread_id, OnceBarrier& compile_pre
    if (mode == ExecutionMode::Fused) {
       // Run compiled morsels till exhaustion.
       while (std::holds_alternative<Suboperator::PickedMorsel>(runFusedMorsel(thread_id))) {}
+   } else if (mode == ExecutionMode::Interpreted && interpreterProfiling()) {
+      // Phase 9 calibration: thread-local profile, published once at the end of the swimlane.
+      std::vector<PipelineStats::PipelineRecord::SubopProfile> profile(interpreters.size());
+      // The first non-void input and output column of every interpreter, looked up once.
+      auto column = [&](const std::vector<const IU*>& ius) -> const Column* {
+         for (const IU* iu : ius) {
+            if (!dynamic_cast<IR::Void*>(iu->type.get())) {
+               return &context->getColumn(*iu, thread_id);
+            }
+         }
+         return nullptr;
+      };
+      std::vector<std::pair<const Column*, const Column*>> columns;
+      for (const size_t subop_idx : interpreter_subops) {
+         const auto& op = *pipe.getSubops()[subop_idx];
+         columns.emplace_back(column(op.getSourceIUs()), column(op.getIUs()));
+      }
+      while (std::holds_alternative<Suboperator::PickedMorsel>(runInterpretedMorselProfiled(thread_id, profile, columns))) {}
+      subop_thread_profiles[thread_id] = std::move(profile);
    } else if (mode == ExecutionMode::Interpreted) {
       // Run interpreted morsels till exhaustion.
       while (std::holds_alternative<Suboperator::PickedMorsel>(runInterpretedMorsel(thread_id))) {}
@@ -217,6 +241,9 @@ void PipelineExecutor::runSwimlanes() {
    if (mode == ExecutionMode::Hybrid) {
       // Instrumentation: one slot per worker thread.
       hybrid_thread_stats.assign(num_threads, PipelineStats::HybridThreadStats{});
+   }
+   if (mode == ExecutionMode::Interpreted && interpreterProfiling()) {
+      subop_thread_profiles.assign(num_threads, {});
    }
 
    // If we are in hybrid mode all threads need to synchronize around the compiled
@@ -353,6 +380,22 @@ PipelineExecutor::PipelineStats PipelineExecutor::runPipeline() {
    if (mode == ExecutionMode::Hybrid) {
       record.hybrid_threads = std::move(hybrid_thread_stats);
    }
+   if (!subop_thread_profiles.empty()) {
+      record.subops.resize(interpreters.size());
+      for (size_t k = 0; k < interpreters.size(); ++k) {
+         auto& total = record.subops[k];
+         total.subop_idx = interpreter_subops[k];
+         total.id = pipe.getSubops()[interpreter_subops[k]]->id();
+         for (const auto& profile : subop_thread_profiles) {
+            if (k < profile.size()) {
+               total.calls += profile[k].calls;
+               total.rows_in += profile[k].rows_in;
+               total.rows_out += profile[k].rows_out;
+               total.nanos += profile[k].nanos;
+            }
+         }
+      }
+   }
    result.pipelines.push_back(std::move(record));
    return result;
 }
@@ -397,6 +440,7 @@ void PipelineExecutor::setUpInterpreted() {
          // Only operators without outgoing strong links have to be interpreted.
          // The first interpreter is the one picking morsels from the source table.
          interpreters.push_back(std::make_unique<InterpretedRunner>(pipe, k, *context, interpreters.empty()));
+         interpreter_subops.push_back(k);
          // Store the mapping from suboperator to interpreter.
          interpreter_offsets.push_back(suboperator_idx);
          suboperator_idx++;
@@ -522,6 +566,36 @@ Suboperator::PickMorselResult PipelineExecutor::runInterpretedMorsel(size_t thre
          // Tell the printer that a morsel is done.
          if (printer->markMorselDone(*context, thread_id)) {
             // Output is closed - no more work to be done.
+            return Suboperator::NoMoreMorsels{};
+         }
+      }
+      cleanUp(thread_id);
+   }
+   return morsel;
+}
+
+Suboperator::PickMorselResult PipelineExecutor::runInterpretedMorselProfiled(size_t thread_id, std::vector<PipelineStats::PipelineRecord::SubopProfile>& profile, const std::vector<std::pair<const Column*, const Column*>>& columns) {
+   auto morsel = interpreters[0]->pickMorsel(thread_id);
+   if (auto picked = std::get_if<Suboperator::PickedMorsel>(&morsel)) {
+      // One clock read between two interpreters: the stop of one is the start of the next.
+      auto start = std::chrono::steady_clock::now();
+      for (size_t k = 0; k < interpreters.size(); ++k) {
+         auto& entry = profile[k];
+         // The input rows have to be read before the interpreter runs: a filter writes its output in place.
+         const size_t rows_in = k == 0 || !columns[k].first ? (k == 0 ? picked->morsel_size : 0) : columns[k].first->size;
+         if (k > 0) {
+            interpreters[k]->pickMorsel(thread_id);
+         }
+         runMorselWithRetry(*interpreters[k], thread_id);
+         const auto stop = std::chrono::steady_clock::now();
+         entry.calls++;
+         entry.rows_in += rows_in;
+         entry.rows_out += columns[k].second ? columns[k].second->size : 0;
+         entry.nanos += std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start).count();
+         start = stop;
+      }
+      if (auto printer = pipe.getPrettyPrinter()) {
+         if (printer->markMorselDone(*context, thread_id)) {
             return Suboperator::NoMoreMorsels{};
          }
       }

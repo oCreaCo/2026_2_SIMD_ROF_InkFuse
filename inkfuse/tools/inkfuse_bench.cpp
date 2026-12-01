@@ -1,12 +1,15 @@
 #include "PerfEvent.hpp"
 #include "common/Helpers.h"
 #include "common/TPCH.h"
+#include "exec/Calibration.h"
+#include "exec/MachineProfile.h"
 #include "exec/QueryExecutor.h"
 #include "gflags/gflags.h"
 #include "interpreter/FragmentCache.h"
 #include "storage/TableStatistics.h"
 #include <chrono>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <set>
@@ -21,6 +24,9 @@ DEFINE_bool(perf_events, false, "should we collect perf events for each query?")
 DEFINE_int32(threads, 0, "number of worker threads, 0 = all hardware threads");
 DEFINE_string(backends, "", "comma separated backends to run (default: all)");
 DEFINE_string(queries, "", "comma separated queries to run (default: all)");
+DEFINE_string(machine_profile, "", "machine profile of the fragment pruning cost model (exec/MachineProfile.h); default: built-in constants");
+DEFINE_string(calibrate_machine_profile, "", "measure the machine constants with -threads workers before loading the data (they replace those of -machine_profile, its primitive costs stay), write the profile to this file and use it");
+DEFINE_uint64(calibration_rows, 0, "calibration workload of the machine profile (exec/Calibration.h): run its plans on generated tables with this many fact rows instead of the TPC-H queries on the data directory");
 DEFINE_bool(interleave, false, "rep-major order: each rep runs every query on all backends back to back, backend order rotated per rep (Phase 8)");
 
 namespace {
@@ -41,8 +47,8 @@ If you want to demo inkfuse in a more interactive way try out the inkfuse_runner
 binary instead.
 )";
 
-/// The queries used for benchmarking.
-const std::vector<std::pair<std::string, decltype(tpch::q1)*>> queries = {
+/// The queries used for benchmarking. -calibration_rows replaces them with the calibration plans.
+std::vector<std::pair<std::string, std::function<std::unique_ptr<Print>(const Schema&)>>> queries = {
    {"q1", tpch::q1},
    {"q2", tpch::q2},
    {"q3", tpch::q3},
@@ -72,6 +78,8 @@ const std::vector<std::pair<std::string, decltype(tpch::q1)*>> queries = {
 struct Backend {
    std::string name;
    PipelineExecutor::ExecutionMode mode;
+   /// Interpreted mode: record time and rows per suboperator (subops_*.csv, calibration of the pruning cost model).
+   bool profile_suboperators = false;
 };
 
 const std::vector<Backend> backends = {
@@ -79,6 +87,9 @@ const std::vector<Backend> backends = {
    {"interpreted", PipelineExecutor::ExecutionMode::Interpreted},
    {"fused", PipelineExecutor::ExecutionMode::Fused},
    {"rof", PipelineExecutor::ExecutionMode::ROF},
+   // Calibration of the pruning cost model: the interpreted backend with the suboperator profile.
+   // Its latency includes the profiling overhead.
+   {"interpreted_prof", PipelineExecutor::ExecutionMode::Interpreted, true},
 };
 
 }
@@ -98,12 +109,43 @@ int main(int argc, char* argv[]) {
    std::cout << "Generating & Loading Fragments ..." << std::endl;
    FragmentCache::instance();
 
+   // Machine profile of the fragment pruning cost model (Phase 9): measured here, loaded, or the built-in constants.
+   if (!FLAGS_machine_profile.empty()) {
+      machineProfile() = MachineProfile::load(FLAGS_machine_profile);
+   }
+   if (!FLAGS_calibrate_machine_profile.empty()) {
+      // The measured constants replace the loaded ones; the primitive costs of -machine_profile stay.
+      const MachineProfile measured = MachineProfile::calibrate(num_threads);
+      machineProfile().threads = measured.threads;
+      machineProfile().bytes_per_second = measured.bytes_per_second;
+      machineProfile().pipeline_overhead_seconds = measured.pipeline_overhead_seconds;
+      machineProfile().min_compile_seconds = measured.min_compile_seconds;
+      machineProfile().branch_miss_cycles = measured.branch_miss_cycles;
+      machineProfile().branch_miss_curve = measured.branch_miss_curve;
+      machineProfile().misses_per_transition = measured.misses_per_transition;
+      machineProfile().stlf_cycles_per_passing_row = measured.stlf_cycles_per_passing_row;
+      machineProfile().boundary_cycles_per_byte = measured.boundary_cycles_per_byte;
+      machineProfile().core_cycles_per_ns = measured.core_cycles_per_ns;
+      machineProfile().save(FLAGS_calibrate_machine_profile);
+   }
+   std::cout << "Machine profile: " << machineProfile().threads << " threads, " << machineProfile().bytes_per_second / 1e9 << " GB/s, pipeline overhead "
+             << machineProfile().pipeline_overhead_seconds * 1e3 << " ms, min compile " << machineProfile().min_compile_seconds * 1e3 << " ms, mispredict "
+             << machineProfile().branch_miss_cycles << " cycles" << std::endl;
+
    // Load data.
    std::cout << "Loading Data ..." << std::endl;
-   auto schema = tpch::getTPCHSchema();
+   auto schema = FLAGS_calibration_rows > 0 ? calibrationSchema(FLAGS_calibration_rows) : tpch::getTPCHSchema();
+   if (FLAGS_calibration_rows > 0) {
+      queries.clear();
+      for (const auto& plan : calibrationPlans()) {
+         queries.emplace_back(plan.name, plan.build);
+      }
+   }
    {
       auto start = std::chrono::steady_clock::now();
-      helpers::loadDataInto(schema, "data", true);
+      if (FLAGS_calibration_rows == 0) {
+         helpers::loadDataInto(schema, "data", true);
+      }
       auto end = std::chrono::steady_clock::now();
       std::cout << "Loaded after " << std::chrono::duration_cast<std::chrono::seconds>(end - start).count() << " seconds" << std::endl;
       // General cost model: the table statistics, once per loaded database.
@@ -154,6 +196,7 @@ int main(int argc, char* argv[]) {
       // Instrumentation outputs (term project, Phase 1). Written outside the timed region.
       std::ofstream pipeline_outfile;
       std::ofstream hybrid_outfile;
+      std::ofstream subop_outfile;
    };
 
    auto set_up = [&](const Backend& backend) {
@@ -165,7 +208,7 @@ int main(int argc, char* argv[]) {
          if (!run.pipeline_outfile.is_open()) {
             throw std::runtime_error("Could not open result file " + p_name);
          }
-         run.pipeline_outfile << "engine,query,sf,rep,pipeline,wall_us,codegen_us,compiled_ready,compile_us,compile_ready_offset_us\n";
+         run.pipeline_outfile << "engine,query,sf,rep,pipeline,wall_us,codegen_us,compiled_ready,compile_us,compile_ready_offset_us,runtime_st_us,runtime_mt_us,task,task_bytes,est_runtime_us\n";
          if (backend_mode == PipelineExecutor::ExecutionMode::Hybrid) {
             const std::string h_name = "hybrid_morsels_inkfuse_" + backend.name + "_" + sf + ".csv";
             run.hybrid_outfile.open(h_name);
@@ -179,6 +222,14 @@ int main(int argc, char* argv[]) {
                                << "chosen_compiled_morsels,chosen_compiled_tuples,"
                                << "chosen_interp_morsels,chosen_interp_tuples\n";
          }
+         if (backend.profile_suboperators) {
+            const std::string s_name = "subops_inkfuse_" + backend.name + "_" + sf + ".csv";
+            run.subop_outfile.open(s_name);
+            if (!run.subop_outfile.is_open()) {
+               throw std::runtime_error("Could not open result file " + s_name);
+            }
+            run.subop_outfile << "engine,query,sf,rep,pipeline,subop,id,calls,rows_in,rows_out,nanos,table_bytes,first_read_bytes,dominant\n";
+         }
       }
       return run;
    };
@@ -187,6 +238,7 @@ int main(int argc, char* argv[]) {
    auto run_one = [&](BackendRun& run, size_t k, int32_t rep, size_t run_id) {
       const std::string& backend_name = run.backend->name;
       const auto backend_mode = run.backend->mode;
+      interpreterProfiling() = run.backend->profile_suboperators;
       params.setParam("backend", backend_name);
       const auto& [q_name, query_f] = queries[k];
       params.setParam("query", q_name);
@@ -220,10 +272,26 @@ int main(int argc, char* argv[]) {
          // A codegen stall would mean the 200 ms wait was too short.
          std::cout << "perf " << backend_name << " " << q_name << " rep " << rep << " codegen_us " << query_stats.codegen_microseconds << "\n";
       } else {
+         // Inputs of the machine profile's fit: the hash table a suboperator touches (primitive cost by table size), the
+         // runtime task after a pipeline (task time by table size).
+         std::shared_ptr<const PlanEstimates> estimates = control_block->estimates;
+         if (!estimates && run.backend->profile_suboperators) {
+            estimates = std::make_shared<const PlanEstimates>(estimatePlan(*control_block->root));
+         }
          for (const auto& p : query_stats.pipelines) {
+            Pipeline& pipe = *control_block->dag.getPipelines()[p.pipeline_idx];
+            // The runtime task after the pipeline (a pipeline has one sink, so at most one): its estimate.
+            QueryExecutor::RuntimeTaskEstimate task;
+            for (const auto& rt_task : control_block->dag.getRuntimeTasks()) {
+               if (rt_task.after_pipe == p.pipeline_idx) {
+                  task = QueryExecutor::estimateRuntimeTask(rt_task, estimates.get(), num_threads);
+               }
+            }
             run.pipeline_outfile << "inkfuse_" << backend_name << "," << q_name << "," << sf << "," << rep << ","
                                  << p.pipeline_idx << "," << p.wall_microseconds << "," << p.codegen_microseconds << ","
-                                 << p.compiled_ready << "," << p.compile_microseconds << "," << p.compile_ready_offset_microseconds << "\n";
+                                 << p.compiled_ready << "," << p.compile_microseconds << "," << p.compile_ready_offset_microseconds << ","
+                                 << p.runtime_microseconds_st << "," << p.runtime_microseconds_mt << ","
+                                 << task.kind << "," << task.table_bytes << "," << 1e6 * task.seconds << "\n";
             for (size_t t = 0; t < p.hybrid_threads.size(); ++t) {
                const auto& h = p.hybrid_threads[t];
                run.hybrid_outfile << "inkfuse_" << backend_name << "," << q_name << "," << sf << "," << rep << ","
@@ -234,9 +302,22 @@ int main(int argc, char* argv[]) {
                                   << h.chosen_compiled.morsels << "," << h.chosen_compiled.tuples << ","
                                   << h.chosen_interpreted.morsels << "," << h.chosen_interpreted.tuples << "\n";
             }
+            const auto first_reads = QueryExecutor::firstReads(pipe);
+            for (const auto& s : p.subops) {
+               const auto est = estimates->find(pipe.getSubops()[s.subop_idx]->getSourceOp());
+               double first_read_bytes = 0;
+               for (const double width : first_reads[s.subop_idx]) {
+                  first_read_bytes += width;
+               }
+               run.subop_outfile << "inkfuse_" << backend_name << "," << q_name << "," << sf << "," << rep << "," << p.pipeline_idx << ","
+                                 << s.subop_idx << "," << s.id << "," << s.calls << "," << s.rows_in << "," << s.rows_out << "," << s.nanos << ","
+                                 << (est != estimates->end() ? est->second.table_bytes : 0.0) << "," << first_read_bytes << ","
+                                 << (est != estimates->end() ? est->second.dominant : 0.0) << "\n";
+            }
          }
          run.pipeline_outfile.flush();
          run.hybrid_outfile.flush();
+         run.subop_outfile.flush();
       }
    };
 

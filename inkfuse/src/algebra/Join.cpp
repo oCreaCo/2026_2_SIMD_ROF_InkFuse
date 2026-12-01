@@ -247,6 +247,7 @@ void Join::decayPkJoin(inkfuse::PipelineDAG& dag) const {
                                                                           mat_state,
                                                                           ht_state,
                                                                           type == JoinType::LeftOuter); },
+         .op = this,
       });
    {
       // Step 2: Construct the probe pipeline.

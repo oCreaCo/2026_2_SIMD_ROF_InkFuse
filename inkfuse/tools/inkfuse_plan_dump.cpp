@@ -12,6 +12,7 @@
 #include "codegen/backend_c/BackendC.h"
 #include "common/Helpers.h"
 #include "common/TPCH.h"
+#include "exec/MachineProfile.h"
 #include "exec/PipelineExecutor.h"
 #include "gflags/gflags.h"
 #include "storage/TableStatistics.h"
@@ -28,6 +29,7 @@ DEFINE_string(data, "", "directory with the .tbl files: load them and collect th
 DEFINE_int32(sample_runs, 128, "with -data: runs of the statistics sample per relation");
 DEFINE_int32(sample_run_length, 32, "with -data: consecutive rows per run of the statistics sample");
 DEFINE_string(sample_seeds, "42", "with -data: seed of the statistics sample; -estimates takes a comma separated list and prints one section per seed");
+DEFINE_string(machine_profile, "", "machine profile (exec/MachineProfile.h) whose constants the decisions use; default: built-in constants");
 DEFINE_bool(estimates, false, "instead of simulating cuts, print what the plan estimator derives from the table statistics for every pipeline (needs -data)");
 
 namespace {
@@ -183,6 +185,9 @@ void dumpEstimates(const std::string& q, PipelineExecutor::QueryControlBlock& co
 int main(int argc, char* argv[]) {
    gflags::ParseCommandLineFlags(&argc, &argv, true);
    std::filesystem::create_directories(FLAGS_out);
+   if (!FLAGS_machine_profile.empty()) {
+      machineProfile() = MachineProfile::load(FLAGS_machine_profile);
+   }
    auto schema = tpch::getTPCHSchema();
    std::vector<std::string> query_names;
    std::stringstream qs(FLAGS_queries);

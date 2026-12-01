@@ -14,6 +14,7 @@
 namespace inkfuse {
 
 struct PrettyPrinter;
+struct RelAlgOp;
 
 /// Pipelines are DAG structured through IU dependencies. The PipelineGraph explicitly
 /// models the edges induced by IU dependencies between sub-operators.
@@ -128,6 +129,9 @@ struct PipelineDAG {
       std::function<void(ExecutionContext&, size_t)> prepare_function;
       /// Multi-threaded worker (e.g. populate hash table).
       std::function<void(ExecutionContext&, size_t)> worker_function;
+      /// Term project (general cost model): the operator whose task this is (a Join builds its hash table, an
+      /// Aggregation merges the tables of the workers). QueryExecutor::estimateRuntimeTask estimates its time.
+      const RelAlgOp* op = nullptr;
    };
    /// Add a runtime task that should be run on all worker threads after a given pipeline id.
    void addRuntimeTask(RuntimeTask task);

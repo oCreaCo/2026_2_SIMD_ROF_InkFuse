@@ -3,9 +3,12 @@
 #include "algebra/suboperators/sinks/CountingSink.h"
 #include "common/Helpers.h"
 #include "common/TPCH.h"
+#include "exec/MachineProfile.h"
 #include "exec/QueryExecutor.h"
 #include "gtest/gtest.h"
 #include "storage/TableStatistics.h"
+#include <filesystem>
+#include <unistd.h>
 
 namespace inkfuse {
 
@@ -123,6 +126,23 @@ INSTANTIATE_TEST_CASE_P(
    [](const ::testing::TestParamInfo<std::tuple<std::string, PipelineExecutor::ExecutionMode>>& info) -> std::string {
       return std::get<0>(info.param) + "_mode_" + std::to_string(static_cast<uint8_t>(std::get<1>(info.param)));
    });
+
+// The runtime task curve of the machine profile: between two points linear in the logarithms of size and time,
+// below the smallest table its time, above the largest proportional to the size. It is saved and loaded.
+TEST(MachineProfileTest, task_seconds) {
+   MachineProfile profile;
+   profile.nanos_per_row = {{"any", 1.0}};
+   profile.task_seconds["build"] = {{1e3, 1e-3}, {1e5, 1e-1}};
+   const std::string path = "/tmp/inkfuse_test_profile_" + std::to_string(getpid()) + ".txt";
+   profile.save(path);
+   const MachineProfile loaded = MachineProfile::load(path);
+   std::filesystem::remove(path);
+   EXPECT_DOUBLE_EQ(loaded.taskSeconds("build", 10), 1e-3);
+   EXPECT_NEAR(loaded.taskSeconds("build", 1e4), 1e-2, 1e-9);
+   EXPECT_NEAR(loaded.taskSeconds("build", 4e5), 4e-1, 1e-9);
+   EXPECT_EQ(loaded.taskSeconds("build", 0), 0);
+   EXPECT_EQ(loaded.taskSeconds("merge", 1e4), 0);
+}
 
 // The first filter of a pipeline, nullptr if it has none.
 const Suboperator* firstFilter(const Pipeline& pipe) {

@@ -249,6 +249,7 @@ void Aggregation::decay(PipelineDAG& dag) const {
       } else {
           throw std::runtime_error("Dispatch to invalid hash table state in aggregate rt worker.");
       } },
+      .op = this,
    });
 
    // Step 4: Attach readers on a new pipeline.

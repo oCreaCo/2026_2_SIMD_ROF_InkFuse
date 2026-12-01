@@ -1,8 +1,12 @@
 #include "exec/QueryExecutor.h"
+#include "algebra/Aggregation.h"
+#include "algebra/suboperators/sources/TableScanSource.h"
+#include "exec/MachineProfile.h"
 
 #include <chrono>
 #include <list>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace inkfuse::QueryExecutor {
@@ -39,6 +43,54 @@ RuntimeStats runRuntimeTask(ExecutionContext& ctx, const PipelineDAG::RuntimeTas
 }
 
 } // namespace
+
+std::vector<std::vector<double>> firstReads(const Pipeline& pipe) {
+   const auto& subops = pipe.getSubops();
+   std::vector<std::vector<double>> reads(subops.size());
+   // Table columns no suboperator read yet.
+   std::unordered_map<const IU*, double> unread;
+   // Read by suboperators that run inside the next interpreted one (strong links).
+   std::vector<double> pending;
+   for (size_t k = 0; k < subops.size(); ++k) {
+      const auto& subop = subops[k];
+      if (dynamic_cast<const TScanIUProvider*>(subop.get())) {
+         unread.emplace(subop->getIUs()[0], static_cast<double>(subop->getIUs()[0]->type->numBytes()));
+         continue;
+      }
+      for (const IU* iu : subop->getSourceIUs()) {
+         if (const auto it = unread.find(iu); it != unread.end()) {
+            pending.push_back(it->second);
+            unread.erase(it);
+         }
+      }
+      if (!subop->outgoingStrongLinks()) {
+         reads[k] = std::move(pending);
+         pending.clear();
+      }
+   }
+   return reads;
+}
+
+RuntimeTaskEstimate estimateRuntimeTask(const PipelineDAG::RuntimeTask& task, const PlanEstimates* estimates, size_t num_threads) {
+   RuntimeTaskEstimate result;
+   if (!estimates || !task.op) {
+      return result;
+   }
+   const auto it = estimates->find(task.op);
+   if (it == estimates->end()) {
+      return result;
+   }
+   const OpEstimate& est = it->second;
+   const bool merge = dynamic_cast<const Aggregation*>(task.op) != nullptr;
+   result.kind = merge ? "merge" : "build";
+   result.table_bytes = est.table_bytes;
+   result.seconds = machineProfile().taskSeconds(result.kind, est.table_bytes);
+   const double entries = static_cast<double>(num_threads) * est.rows_out;
+   if (merge && entries > est.rows_in) {
+      result.seconds *= est.rows_in / entries;
+   }
+   return result;
+}
 
 StepwiseExecutor::StepwiseExecutor(PipelineExecutor::QueryControlBlockArc control_block_, PipelineExecutor::ExecutionMode mode, const std::string& qname, size_t num_threads_)
    : control_block(std::move(control_block_)), mode(mode), qname(qname), num_threads(num_threads_) {
@@ -90,6 +142,10 @@ PipelineExecutor::PipelineStats StepwiseExecutor::runQuery() {
          const auto stats = runRuntimeTask(ctx, *rt_tasks_it, num_threads);
          total_stats.runtime_microseconds_st += stats.single_threaded_micros;
          total_stats.runtime_microseconds_mt += stats.multi_threaded_micros;
+         if (!pipe_stats.pipelines.empty()) {
+            total_stats.pipelines.back().runtime_microseconds_st += stats.single_threaded_micros;
+            total_stats.pipelines.back().runtime_microseconds_mt += stats.multi_threaded_micros;
+         }
          rt_tasks_it++;
       }
       pipeline_idx++;

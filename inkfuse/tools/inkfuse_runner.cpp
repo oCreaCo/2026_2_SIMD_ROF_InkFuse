@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+DEFINE_bool(profile_suboperators, false, "Interpreted mode: time every suboperator (Phase 9 calibration; the profile itself is only written by inkfuse_bench)");
 DEFINE_int32(result_precision, 6, "significant digits of the floating-point numbers in the printed result rows (17: exact, for result checks)");
 
 namespace {
@@ -90,6 +91,7 @@ void runQuery(const std::string& q_name, std::unique_ptr<Print> root, PipelineEx
 int main(int argc, char* argv[]) {
    gflags::SetUsageMessage("inkfuse_runner");
    gflags::ParseCommandLineFlags(&argc, &argv, true);
+   inkfuse::interpreterProfiling() = FLAGS_profile_suboperators;
 
    std::cout.precision(FLAGS_result_precision);
 

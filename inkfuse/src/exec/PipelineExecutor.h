@@ -21,6 +21,11 @@ struct StepwiseExecutor;
 
 struct InterruptableJob;
 
+/// Term project: the Interpreted mode records, per interpreted suboperator of a pipeline, the calls, the input and
+/// output rows and the time over all workers (PipelineRecord::subops). Calibration of the pruning cost model; one
+/// clock read per suboperator and morsel. The other modes ignore it.
+bool& interpreterProfiling();
+
 /// The pipeline executor takes a full pipeline and runs it.
 /// It uses the PipelineRunners in the background to execute a fraction of the overall pipeline.
 struct PipelineExecutor {
@@ -115,6 +120,23 @@ struct PipelineExecutor {
          int64_t compile_ready_offset_microseconds = 0;
          /// Hybrid backend only: per worker thread morsel counts, indexed by thread id.
          std::vector<HybridThreadStats> hybrid_threads;
+         /// interpreterProfiling(): one entry per interpreted suboperator, summed over the workers.
+         struct SubopProfile {
+            /// Index and id of the suboperator in the pipeline.
+            size_t subop_idx = 0;
+            std::string id;
+            size_t calls = 0;
+            /// Rows of the suboperator's first non-void input column (the morsel size for a source), and of its
+            /// first non-void output column.
+            size_t rows_in = 0;
+            size_t rows_out = 0;
+            size_t nanos = 0;
+         };
+         std::vector<SubopProfile> subops;
+         /// The runtime tasks that ran after the pipeline (a join's hash table build, an aggregation's merge): their
+         /// single-threaded and multi-threaded part. Set by the QueryExecutor.
+         size_t runtime_microseconds_st = 0;
+         size_t runtime_microseconds_mt = 0;
       };
       /// One record per executed pipeline, in execution order.
       std::vector<PipelineRecord> pipelines;
@@ -212,6 +234,12 @@ struct PipelineExecutor {
    /// Instrumentation: per-thread morsel counts of the hybrid backend. Every worker thread
    /// writes only its own slot, once, at the end of its swimlane.
    std::vector<PipelineStats::HybridThreadStats> hybrid_thread_stats;
+   /// interpreterProfiling(): suboperator index of every interpreter, and the per worker profiles.
+   std::vector<size_t> interpreter_subops;
+   std::vector<std::vector<PipelineStats::PipelineRecord::SubopProfile>> subop_thread_profiles;
+   /// Like runInterpretedMorsel, but times every interpreter and counts its rows into `profile`.
+   /// `columns`: the worker's input and output column of every interpreter (nullptr if none), resolved by the caller.
+   Suboperator::PickMorselResult runInterpretedMorselProfiled(size_t thread_id, std::vector<PipelineStats::PipelineRecord::SubopProfile>& profile, const std::vector<std::pair<const Column*, const Column*>>& columns);
 
    /// Query executor is responsible for running runtime tasks. It needs access to the
    /// ExecutionContext.

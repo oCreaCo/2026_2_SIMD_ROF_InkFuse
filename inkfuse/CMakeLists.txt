@@ -116,6 +116,8 @@ set(SRC_CC
         "${CMAKE_SOURCE_DIR}/src/algebra/RelAlgOp.cpp"
         "${CMAKE_SOURCE_DIR}/src/exec/PipelineExecutor.cpp"
         "${CMAKE_SOURCE_DIR}/src/exec/QueryExecutor.cpp"
+        "${CMAKE_SOURCE_DIR}/src/exec/Calibration.cpp"
+        "${CMAKE_SOURCE_DIR}/src/exec/MachineProfile.cpp"
         "${CMAKE_SOURCE_DIR}/src/exec/runners/PipelineRunner.cpp"
         "${CMAKE_SOURCE_DIR}/src/exec/runners/CompiledRunner.cpp"
         "${CMAKE_SOURCE_DIR}/src/exec/runners/InterpretedRunner.cpp"
