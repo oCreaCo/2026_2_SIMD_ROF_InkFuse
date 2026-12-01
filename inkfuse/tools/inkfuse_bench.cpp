@@ -81,14 +81,16 @@ struct Backend {
    PipelineExecutor::ExecutionMode mode;
    /// Hybrid modes: compile core limit, one reserved CPU per JIT fragment of the query (hybridCompileByQueryFragments()).
    bool core_limit = false;
+   /// Hybrid modes: fragment pruning (hybridExcludeShortPipelines(), needs -machine_profile with primitive costs).
+   bool pruning = false;
    /// Interpreted mode: record time and rows per suboperator (subops_*.csv, calibration of the pruning cost model).
    bool profile_suboperators = false;
 };
 
-/// The Step 2 modes (ROFSimd, HybridROFSimd) run the Q19 plan with the filter split. Their decisions read the
-/// table statistics collected after loading (storage/TableStatistics.h).
+/// The Step 2 modes (ROFSimd, HybridROFSimd) run the Q19 plan with the filter split. Their decisions and the
+/// fragment pruning read the table statistics collected after loading (storage/TableStatistics.h).
 /// The names keep the suffixes of the measurement records: auto = cut chosen by the cost model,
-/// fs = Q19 filter split, agg = SIMD aggregation, ccj = compile core limit.
+/// fs = Q19 filter split, agg = SIMD aggregation, ccj = compile core limit, ex2 = fragment pruning.
 const std::vector<Backend> backends = {
    {"hybrid", PipelineExecutor::ExecutionMode::Hybrid},
    {"interpreted", PipelineExecutor::ExecutionMode::Interpreted},
@@ -99,11 +101,13 @@ const std::vector<Backend> backends = {
    // Step 2, and its compiled path alone (static).
    {"rof_simd_auto_fs_agg", PipelineExecutor::ExecutionMode::ROFSimd},
    {"hybrid_rof_simd_auto_fs_agg", PipelineExecutor::ExecutionMode::HybridROFSimd},
-   // Step 2 with the compile core limit.
+   // Step 2 with the optimizations: compile core limit, fragment pruning, both (the final configuration).
    {"hybrid_rof_simd_auto_fs_agg_ccj", PipelineExecutor::ExecutionMode::HybridROFSimd, true},
+   {"hybrid_rof_simd_auto_fs_agg_ex2", PipelineExecutor::ExecutionMode::HybridROFSimd, false, true},
+   {"hybrid_rof_simd_auto_fs_agg_ccj_ex2", PipelineExecutor::ExecutionMode::HybridROFSimd, true, true},
    // Calibration of the pruning cost model: the interpreted backend with the suboperator profile.
    // Its latency includes the profiling overhead.
-   {"interpreted_prof", PipelineExecutor::ExecutionMode::Interpreted, false, true},
+   {"interpreted_prof", PipelineExecutor::ExecutionMode::Interpreted, false, false, true},
 };
 
 }
@@ -227,7 +231,7 @@ int main(int argc, char* argv[]) {
          if (!run.pipeline_outfile.is_open()) {
             throw std::runtime_error("Could not open result file " + p_name);
          }
-         run.pipeline_outfile << "engine,query,sf,rep,pipeline,wall_us,codegen_us,compiled_ready,compile_us,compile_ready_offset_us,runtime_st_us,runtime_mt_us,task,task_bytes,est_runtime_us\n";
+         run.pipeline_outfile << "engine,query,sf,rep,pipeline,wall_us,codegen_us,compiled_ready,compile_us,compile_ready_offset_us,compile_excluded,est_wall_us,subops,fragments,simd_subops,simd_agg_cells,est_compiled_wall_us,est_compile_us,runtime_st_us,runtime_mt_us,task,task_bytes,est_runtime_us,est_end_us,alt_est_end_us,alt_ran\n";
          if (backend_mode == PipelineExecutor::ExecutionMode::Hybrid || backend_mode == PipelineExecutor::ExecutionMode::HybridROF ||
              backend_mode == PipelineExecutor::ExecutionMode::HybridROFSimd) {
             const std::string h_name = "hybrid_morsels_inkfuse_" + backend.name + "_" + sf + ".csv";
@@ -260,6 +264,7 @@ int main(int argc, char* argv[]) {
       const auto backend_mode = run.backend->mode;
       simdSplitConfig() = run.simd;
       hybridCompileByQueryFragments() = run.backend->core_limit;
+      hybridExcludeShortPipelines() = run.backend->pruning;
       interpreterProfiling() = run.backend->profile_suboperators;
       params.setParam("backend", backend_name);
       const auto& [q_name, query_f] = queries[k];
@@ -267,7 +272,30 @@ int main(int argc, char* argv[]) {
       params.setParam("rep", std::to_string(rep));
       auto root = query_f(schema);
       auto control_block = std::make_shared<PipelineExecutor::QueryControlBlock>(std::move(root));
+      // Step 2 with the fragment pruning: the filter split of Q19 pays off only in compiled code, in the
+      // interpreter the plan with the split is slower. It runs if its estimated end, with the pipelines the pruning
+      // compiles, is earlier than that of the plan without the split in the interpreter. Otherwise the plan without
+      // the split runs, in the same mode. Both estimates are made inside the measured time.
+      PipelineExecutor::QueryControlBlockArc alt_plan;
+      if (run.backend->pruning && run.simd.filter_split && q_name == "q19") {
+         simdSplitConfig().filter_split = false;
+         alt_plan = std::make_shared<PipelineExecutor::QueryControlBlock>(query_f(schema));
+         simdSplitConfig().filter_split = true;
+      }
+      // Pipelines CSV: the estimated end of the plan of the backend's configuration and of the alternative in the
+      // interpreter (-1 without an alternative), and whether the alternative ran.
+      double est_end = -1;
+      double alt_est_end = -1;
+      bool alt_ran = false;
       const auto start = std::chrono::steady_clock::now();
+      if (alt_plan) {
+         est_end = QueryExecutor::estimateEnd(*control_block, backend_mode, num_threads);
+         alt_est_end = QueryExecutor::estimateEnd(*alt_plan, backend_mode, num_threads, false);
+         if (alt_est_end <= est_end) {
+            control_block = std::move(alt_plan);
+            alt_ran = true;
+         }
+      }
       PipelineExecutor::PipelineStats query_stats;
       if (perf_events) {
          if (num_threads != 1) {
@@ -294,14 +322,15 @@ int main(int argc, char* argv[]) {
          // A codegen stall would mean the 200 ms wait was too short.
          std::cout << "perf " << backend_name << " " << q_name << " rep " << rep << " codegen_us " << query_stats.codegen_microseconds << "\n";
       } else {
-         // Inputs of the machine profile's fit: the hash table a suboperator touches (primitive cost by table size), the
-         // runtime task after a pipeline (task time by table size).
+         // Inputs of the machine profile's fit: what the JIT compiler gets for a pipeline (compilation time), the
+         // hash table a suboperator touches (primitive cost by table size).
          std::shared_ptr<const PlanEstimates> estimates = control_block->estimates;
          if (!estimates && run.backend->profile_suboperators) {
             estimates = std::make_shared<const PlanEstimates>(estimatePlan(*control_block->root));
          }
          for (const auto& p : query_stats.pipelines) {
             Pipeline& pipe = *control_block->dag.getPipelines()[p.pipeline_idx];
+            const JitWork work = PipelineExecutor::jitWork(pipe, backend_mode, estimates.get());
             // The runtime task after the pipeline (a pipeline has one sink, so at most one): its estimate.
             QueryExecutor::RuntimeTaskEstimate task;
             for (const auto& rt_task : control_block->dag.getRuntimeTasks()) {
@@ -312,8 +341,11 @@ int main(int argc, char* argv[]) {
             run.pipeline_outfile << "inkfuse_" << backend_name << "," << q_name << "," << sf << "," << rep << ","
                                  << p.pipeline_idx << "," << p.wall_microseconds << "," << p.codegen_microseconds << ","
                                  << p.compiled_ready << "," << p.compile_microseconds << "," << p.compile_ready_offset_microseconds << ","
-                                 << p.runtime_microseconds_st << "," << p.runtime_microseconds_mt << ","
-                                 << task.kind << "," << task.table_bytes << "," << 1e6 * task.seconds << "\n";
+                                 << p.compile_excluded << "," << p.est_wall_microseconds << "," << work.subops << "," << work.fragments << ","
+                                 << work.simd_subops << "," << work.simd_agg_cells << "," << p.est_compiled_wall_microseconds << ","
+                                 << p.est_compile_microseconds << "," << p.runtime_microseconds_st << "," << p.runtime_microseconds_mt << ","
+                                 << task.kind << "," << task.table_bytes << "," << 1e6 * task.seconds << ","
+                                 << (est_end < 0 ? -1.0 : 1e6 * est_end) << "," << (alt_est_end < 0 ? -1.0 : 1e6 * alt_est_end) << "," << alt_ran << "\n";
             for (size_t t = 0; t < p.hybrid_threads.size(); ++t) {
                const auto& h = p.hybrid_threads[t];
                run.hybrid_outfile << "inkfuse_" << backend_name << "," << q_name << "," << sf << "," << rep << ","

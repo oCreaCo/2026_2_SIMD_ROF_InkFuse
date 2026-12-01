@@ -25,6 +25,14 @@ struct StepwiseExecutor {
    const std::string& qname;
    std::list<PipelineExecutor> executors;
    size_t num_threads;
+   /// Fragment pruning, per pipeline: the decision and the estimates behind it (see PipelineRecord).
+   struct Pruning {
+      int excluded = 0;
+      double est_wall_microseconds = -1;
+      double est_compiled_wall_microseconds = -1;
+      double est_compile_microseconds = -1;
+   };
+   std::vector<Pruning> exclusions;
 };
 
 /// Term project (general cost model): for every suboperator of `pipe`, the widths in bytes of the table columns it
@@ -47,6 +55,16 @@ struct RuntimeTaskEstimate {
 /// rows / (workers * groups) if that is below 1. Too high if the group key is clustered in the scan order: every
 /// group is then in the table of one worker (the statistics do not know that).
 RuntimeTaskEstimate estimateRuntimeTask(const PipelineDAG::RuntimeTask& task, const PlanEstimates* estimates, size_t num_threads);
+
+/// Term project (general cost model): when the fragment pruning expects the query to end, in seconds after its
+/// start, if the plan runs in the hybrid mode `mode`: with the pipelines the pruning would compile, or, with
+/// `compile` false, in the interpreter (no pipeline with an estimate is compiled). Needs the machine profile;
+/// estimates the plan from the table statistics unless the control block has its estimates already.
+/// A plan rewrite that pays off only in compiled code is decided with it (the Q19 filter split of Step 2, slower in
+/// the interpreter): the tools run the rewritten plan if it is estimated to end before the original plan in the
+/// interpreter, otherwise the original plan. The two plans are not compared with both compiled: the estimates of
+/// compiled code are too inaccurate to rank two plans.
+double estimateEnd(PipelineExecutor::QueryControlBlock& control_block, PipelineExecutor::ExecutionMode mode, size_t num_threads, bool compile = true);
 
 /// Run a complete query to completion. Returns aggregated (summed) pipeline statistics.
 PipelineExecutor::PipelineStats runQuery(PipelineExecutor::QueryControlBlockArc control_block_, PipelineExecutor::ExecutionMode mode, const std::string& qname = "query", size_t num_threads = 1);

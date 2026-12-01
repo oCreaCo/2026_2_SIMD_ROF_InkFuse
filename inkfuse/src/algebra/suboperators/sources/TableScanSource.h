@@ -18,6 +18,9 @@ struct TScanDriver final : public LoopDriver {
 
    std::string id() const override;
 
+   /// Rows of the scanned relation.
+   size_t relationSize() const { return rel_size; }
+
    private:
    /// Set up the table scan driver in the respective base pipeline.
    TScanDriver(const RelAlgOp* source, size_t rel_size_);

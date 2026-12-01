@@ -248,7 +248,14 @@ size_t simdAggGroups(const Pipeline& pipe, const PlanEstimates* estimates) {
    return groups <= static_cast<double>(simdSplitConfig().simd_agg_max_groups) ? static_cast<size_t>(groups) : 0;
 }
 
-std::optional<size_t> markSimdSplit(Pipeline& pipe, const PlanEstimates* estimates, SimdCutChoice* choice) {
+std::optional<size_t> simdSplitCut(const Pipeline& pipe, const PlanEstimates* estimates, SimdCutChoice* choice) {
+   // Decided before: the marked suboperator is no legal cut of a second choice, which would find none or another.
+   const auto& subops = pipe.getSubops();
+   for (size_t k = 0; k < subops.size(); ++k) {
+      if (subops[k]->getOptimizationProperties().rof_strategy == ROFStrategy::SplitJIT) {
+         return k;
+      }
+   }
    const auto scope = findPredicateFilter(pipe);
    if (!scope) {
       return std::nullopt;
@@ -258,6 +265,11 @@ std::optional<size_t> markSimdSplit(Pipeline& pipe, const PlanEstimates* estimat
    if (choice) {
       *choice = c;
    }
+   return cut;
+}
+
+std::optional<size_t> markSimdSplit(Pipeline& pipe, const PlanEstimates* estimates, SimdCutChoice* choice) {
+   const auto cut = simdSplitCut(pipe, estimates, choice);
    if (cut) {
       pipe.getSubops()[*cut]->setROFStrategy(ROFStrategy::SplitJIT);
    }

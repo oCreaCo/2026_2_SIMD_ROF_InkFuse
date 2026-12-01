@@ -25,6 +25,8 @@ struct Aggregation : public RelAlgOp {
    /// table and packs its key, 0 otherwise (no key, a complex key, or a single key column: that one is handed to
    /// the hash table as it is, a form the SIMD lowering does not handle).
    size_t simpleKeyBytes() const { return requires_complex_ht || group_by.size() < 2 ? 0 : key_size; }
+   /// Aggregate states of one group (granules).
+   size_t stateCount() const { return granules.size(); }
 
    private:
    /// Plan the aggregation by splitting it into granules.

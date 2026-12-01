@@ -267,6 +267,218 @@ INSTANTIATE_TEST_CASE_P(
       return std::get<0>(info.param) + "_mode_" + std::to_string(static_cast<uint8_t>(std::get<1>(info.param)));
    });
 
+// Term project, fragment pruning with the compile core limit. The compilation time of the machine profile is the
+// parameter: with 1 us the code of every pipeline is ready at once, with 10 s no code is ready before the test data
+// is processed, so every pipeline with an estimate is pruned. The estimates come from the table statistics of the
+// test data.
+class TPCHFragmentPruningTestT : public ::testing::TestWithParam<std::tuple<std::string, PipelineExecutor::ExecutionMode, size_t>> {
+   public:
+   static void SetUpTestCase() {
+      TPCHQueriesTestT::SetUpTestCase();
+      collectStatistics(*TPCHQueriesTestT::schema);
+   }
+   static void TearDownTestCase() { TPCHQueriesTestT::TearDownTestCase(); }
+};
+
+TEST_P(TPCHFragmentPruningTestT, run) {
+   std::string test_name = std::get<0>(GetParam());
+   auto root = generator_map.at(test_name)(*TPCHQueriesTestT::schema);
+   auto& printer = root->printer;
+   auto control_block = std::make_shared<PipelineExecutor::QueryControlBlock>(std::move(root));
+   std::stringstream stream;
+   printer->setOstream(stream);
+   hybridCompileByQueryFragments() = true;
+   hybridExcludeShortPipelines() = true;
+   const MachineProfile saved_profile = machineProfile();
+   machineProfile().compile_base_seconds = 1e-6 * static_cast<double>(std::get<2>(GetParam()));
+   // Made-up primitive costs: 100 ns per call, 2 ns per row for every suboperator, compiled code 4 times faster.
+   machineProfile().nanos_per_call = 100;
+   machineProfile().nanos_per_row = {{"any", 2.0}};
+   machineProfile().compiled_nanos_per_row = {{"any", 0.5}};
+   const auto stats = QueryExecutor::runQuery(control_block, std::get<1>(GetParam()), test_name + "_ccx_" + std::to_string(static_cast<int>(std::get<1>(GetParam()))) + "_" + std::to_string(std::get<2>(GetParam())), 8);
+   machineProfile() = saved_profile;
+   hybridExcludeShortPipelines() = false;
+   hybridCompileByQueryFragments() = false;
+   EXPECT_EQ(printer->num_rows, expected_rows.at(test_name));
+   if (std::get<2>(GetParam()) >= 10'000'000) {
+      // Only pipelines with an estimate are pruned, and every one that ends before its code is ready is.
+      // Without an estimate (a source that is neither a table nor an aggregation) a pipeline stays compiled.
+      for (const auto& p : stats.pipelines) {
+         if (p.compile_excluded != 0) {
+            EXPECT_GE(p.est_wall_microseconds, 0) << "pipeline " << p.pipeline_idx;
+         }
+         if (p.est_wall_microseconds >= 0 && p.est_wall_microseconds < 1e7) {
+            EXPECT_NE(p.compile_excluded, 0) << "pipeline " << p.pipeline_idx;
+         }
+      }
+   }
+}
+
+INSTANTIATE_TEST_CASE_P(
+   tpch_fragment_pruning,
+   TPCHFragmentPruningTestT,
+   ::testing::Combine(
+      ::testing::Values("q1", "q3", "q4", "q5", "q6", "q14", "q18", "q19", "l_count", "q_bigjoin", "l_point"),
+      ::testing::Values(
+         PipelineExecutor::ExecutionMode::Hybrid,
+         PipelineExecutor::ExecutionMode::HybridROF,
+         PipelineExecutor::ExecutionMode::HybridROFSimd),
+      ::testing::Values(size_t{1}, size_t{10'000'000})),
+   [](const ::testing::TestParamInfo<std::tuple<std::string, PipelineExecutor::ExecutionMode, size_t>>& info) -> std::string {
+      return std::get<0>(info.param) + "_mode_" + std::to_string(static_cast<uint8_t>(std::get<1>(info.param))) + "_bound_" + std::to_string(std::get<2>(info.param));
+   });
+
+// Term project, fragment pruning: a pipeline that reads an aggregation the statistics cannot estimate. In Q13 the
+// group key of the first aggregation comes out of an outer join and the key of the second is a count. Their groups
+// are estimated by the upper bound, the rows that reach the aggregation (1500 orders in the test data), not by the
+// 2^32 values a 4 byte key can take: with 2 ns per row and suboperator such a pipeline takes far less than 1 s.
+TEST(TPCHUnknownGroupsTest, q13) {
+   auto schema = tpch::getTPCHSchema();
+   helpers::loadDataInto(schema, "test/tpch/testdata", true);
+   collectStatistics(schema);
+   auto root = tpch::q13(schema);
+   auto& printer = root->printer;
+   auto control_block = std::make_shared<PipelineExecutor::QueryControlBlock>(std::move(root));
+   std::stringstream stream;
+   printer->setOstream(stream);
+   hybridCompileByQueryFragments() = true;
+   hybridExcludeShortPipelines() = true;
+   const MachineProfile saved_profile = machineProfile();
+   machineProfile().compile_base_seconds = 10;
+   machineProfile().nanos_per_call = 100;
+   machineProfile().nanos_per_row = {{"any", 2.0}};
+   machineProfile().compiled_nanos_per_row = {{"any", 0.5}};
+   const auto stats = QueryExecutor::runQuery(control_block, PipelineExecutor::ExecutionMode::HybridROFSimd, "q13_ccu");
+   machineProfile() = saved_profile;
+   hybridExcludeShortPipelines() = false;
+   hybridCompileByQueryFragments() = false;
+   size_t aggregation_sources = 0;
+   for (const auto& p : stats.pipelines) {
+      const auto& source = *control_block->dag.getPipelines()[p.pipeline_idx]->getSubops()[0];
+      if (dynamic_cast<const Aggregation*>(source.getSourceOp())) {
+         aggregation_sources++;
+         EXPECT_GE(p.est_wall_microseconds, 0) << "pipeline " << p.pipeline_idx;
+         EXPECT_LT(p.est_wall_microseconds, 1e6) << "pipeline " << p.pipeline_idx;
+         EXPECT_NE(p.compile_excluded, 0) << "pipeline " << p.pipeline_idx;
+      }
+   }
+   EXPECT_EQ(aggregation_sources, 2);
+}
+
+// Term project, fragment pruning: a runtime task between two pipelines (hash table build, aggregation merge) lets
+// the compilations go on. With made-up task times of at least 100 s and a compilation time of 10 s, the code of
+// every pipeline behind the first task is ready when the pipeline starts: it is compiled if its code is faster.
+// The pipelines up to that task end before any code is ready and stay pruned.
+class TPCHPruningBehindTaskTestT : public ::testing::TestWithParam<std::string> {
+   public:
+   static void SetUpTestCase() {
+      TPCHQueriesTestT::SetUpTestCase();
+      collectStatistics(*TPCHQueriesTestT::schema);
+   }
+   static void TearDownTestCase() { TPCHQueriesTestT::TearDownTestCase(); }
+};
+
+TEST_P(TPCHPruningBehindTaskTestT, run) {
+   const std::string test_name = GetParam();
+   auto root = generator_map.at(test_name)(*TPCHQueriesTestT::schema);
+   auto& printer = root->printer;
+   auto control_block = std::make_shared<PipelineExecutor::QueryControlBlock>(std::move(root));
+   std::stringstream stream;
+   printer->setOstream(stream);
+   hybridCompileByQueryFragments() = true;
+   hybridExcludeShortPipelines() = true;
+   const MachineProfile saved_profile = machineProfile();
+   machineProfile().compile_base_seconds = 10;
+   machineProfile().nanos_per_call = 100;
+   machineProfile().nanos_per_row = {{"any", 2.0}};
+   machineProfile().compiled_nanos_per_row = {{"any", 0.5}};
+   machineProfile().task_seconds = {{"build", {{1.0, 100.0}}}, {"merge", {{1.0, 100.0}}}};
+   const auto stats = QueryExecutor::runQuery(control_block, PipelineExecutor::ExecutionMode::HybridROFSimd, test_name + "_cct");
+   machineProfile() = saved_profile;
+   hybridExcludeShortPipelines() = false;
+   hybridCompileByQueryFragments() = false;
+   EXPECT_EQ(printer->num_rows, expected_rows.at(test_name));
+   const auto& tasks = control_block->dag.getRuntimeTasks();
+   ASSERT_FALSE(tasks.empty());
+   size_t compiled = 0;
+   for (const auto& p : stats.pipelines) {
+      if (p.est_wall_microseconds < 0) {
+         continue;
+      }
+      if (p.pipeline_idx <= tasks.front().after_pipe) {
+         EXPECT_NE(p.compile_excluded, 0) << "pipeline " << p.pipeline_idx;
+      } else if (p.est_compiled_wall_microseconds < p.est_wall_microseconds) {
+         EXPECT_EQ(p.compile_excluded, 0) << "pipeline " << p.pipeline_idx;
+         compiled++;
+      }
+   }
+   EXPECT_GT(compiled, 0);
+}
+
+INSTANTIATE_TEST_CASE_P(
+   tpch_pruning_behind_task,
+   TPCHPruningBehindTaskTestT,
+   ::testing::Values("q3", "q4", "q5", "q14", "q19"));
+
+// Term project (general cost model): QueryExecutor::estimateEnd is the end of the query the fragment pruning
+// expects, for both plans of Q19 (with and without the filter split of Step 2).
+// - With a compilation of 1 us the code is ready at once and 4 times faster: the end with the pipelines the pruning
+//   compiles is earlier than the end in the interpreter (`compile` false).
+// - With a compilation of 10 s every pipeline with an estimate is pruned and the test profile has no task times:
+//   both ends are the sum of the estimated interpreted times of the pipelines the query then runs with.
+class TPCHEstimateEndTest : public ::testing::Test {
+   public:
+   static void SetUpTestCase() {
+      TPCHQueriesTestT::SetUpTestCase();
+      collectStatistics(*TPCHQueriesTestT::schema);
+   }
+   static void TearDownTestCase() { TPCHQueriesTestT::TearDownTestCase(); }
+};
+
+TEST_F(TPCHEstimateEndTest, q19_plans) {
+   hybridCompileByQueryFragments() = true;
+   hybridExcludeShortPipelines() = true;
+   const MachineProfile saved_profile = machineProfile();
+   machineProfile().compile_base_seconds = 10;
+   machineProfile().nanos_per_call = 100;
+   machineProfile().nanos_per_row = {{"any", 2.0}};
+   machineProfile().compiled_nanos_per_row = {{"any", 0.5}};
+   const auto mode = PipelineExecutor::ExecutionMode::HybridROFSimd;
+   std::vector<double> ends;
+   for (const bool split : {false, true}) {
+      simdSplitConfig().filter_split = split;
+      auto root = generator_map.at("q19")(*TPCHQueriesTestT::schema);
+      simdSplitConfig().filter_split = false;
+      auto& printer = root->printer;
+      auto control_block = std::make_shared<PipelineExecutor::QueryControlBlock>(std::move(root));
+      std::stringstream stream;
+      printer->setOstream(stream);
+      machineProfile().compile_base_seconds = 1e-6;
+      EXPECT_LT(QueryExecutor::estimateEnd(*control_block, mode, 1), QueryExecutor::estimateEnd(*control_block, mode, 1, false));
+      machineProfile().compile_base_seconds = 10;
+      ends.push_back(QueryExecutor::estimateEnd(*control_block, mode, 1));
+      EXPECT_DOUBLE_EQ(QueryExecutor::estimateEnd(*control_block, mode, 1, false), ends.back());
+      const auto stats = QueryExecutor::runQuery(control_block, mode, std::string("q19_end_") + (split ? "split" : "unsplit"));
+      EXPECT_EQ(printer->num_rows, expected_rows.at("q19"));
+      double sum = 0;
+      for (const auto& p : stats.pipelines) {
+         if (p.est_wall_microseconds >= 0) {
+            EXPECT_NE(p.compile_excluded, 0) << "pipeline " << p.pipeline_idx;
+            sum += p.est_wall_microseconds;
+         } else {
+            sum += 1e6 * machineProfile().pipeline_overhead_seconds;
+         }
+      }
+      EXPECT_GT(ends.back(), 0);
+      EXPECT_NEAR(1e6 * ends.back(), sum, 1.0) << (split ? "split" : "unsplit");
+   }
+   // The two plans cost differently.
+   EXPECT_NE(ends[0], ends[1]);
+   machineProfile() = saved_profile;
+   hybridExcludeShortPipelines() = false;
+   hybridCompileByQueryFragments() = false;
+}
+
 // The runtime task curve of the machine profile: between two points linear in the logarithms of size and time,
 // below the smallest table its time, above the largest proportional to the size. It is saved and loaded.
 TEST(MachineProfileTest, task_seconds) {
@@ -371,7 +583,8 @@ INSTANTIATE_TEST_CASE_P(
 
 // The cut choices of the cost model with the exact filter statistics of SF10 (results/phase7/stats, i.i.d. rows).
 // Only Q6 p0 and Q4 p1 are cut (behind the filter); every other candidate stays fused. Also checks the code features
-// the pass computes.
+// the pass computes, and that asking what the JIT gets (the fragment pruning does, before the pipeline is set up)
+// leaves the decision as it is.
 TEST(SimdSplitChoiceTest, choices) {
    // (query, pipeline) -> pass rate of its first filter, branches {reach, pass rate} of the fused loop.
    const std::map<std::pair<std::string, size_t>, std::pair<double, std::vector<std::pair<double, double>>>> sf10{
@@ -395,6 +608,7 @@ TEST(SimdSplitChoiceTest, choices) {
          if (const auto stats = sf10.find({query, p}); stats != sf10.end()) {
             estimates[firstFilter(*pipes[p])->getSourceOp()] = filterEstimate(stats->second.first, stats->second.second);
          }
+         const JitWork before = PipelineExecutor::jitWork(*pipes[p], PipelineExecutor::ExecutionMode::ROFSimd, &estimates);
          SimdCutChoice choice;
          const auto cut = markSimdSplit(*pipes[p], &estimates, &choice);
          const auto expected = expected_cuts.find({query, p});
@@ -402,7 +616,13 @@ TEST(SimdSplitChoiceTest, choices) {
             EXPECT_FALSE(cut.has_value()) << query << " pipeline " << p;
          } else {
             EXPECT_EQ(cut, std::optional<size_t>{expected->second}) << query << " pipeline " << p;
+            EXPECT_EQ(before.simd_subops, expected->second) << query << " pipeline " << p;
          }
+         // A second call finds the same cut, and the JIT gets what was counted before the cut was marked.
+         EXPECT_EQ(markSimdSplit(*pipes[p], &estimates), cut) << query << " pipeline " << p;
+         const JitWork after = PipelineExecutor::jitWork(*pipes[p], PipelineExecutor::ExecutionMode::ROFSimd, &estimates);
+         EXPECT_EQ(before.fragments, after.fragments) << query << " pipeline " << p;
+         EXPECT_EQ(before.simd_subops, after.simd_subops) << query << " pipeline " << p;
          choices[{query, p}] = choice;
       }
    }

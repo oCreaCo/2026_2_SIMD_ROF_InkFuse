@@ -2,6 +2,7 @@
 #include "algebra/SimdSplit.h"
 #include "common/Helpers.h"
 #include "common/TPCH.h"
+#include "exec/MachineProfile.h"
 #include "exec/QueryExecutor.h"
 #include "gflags/gflags.h"
 #include "interpreter/FragmentCache.h"
@@ -14,7 +15,9 @@
 #include <unordered_map>
 #include <vector>
 
+DEFINE_string(machine_profile, "", "machine profile of the fragment pruning cost model (exec/MachineProfile.h)");
 DEFINE_bool(profile_suboperators, false, "Interpreted mode: time every suboperator (Phase 9 calibration; the profile itself is only written by inkfuse_bench)");
+DEFINE_bool(hybrid_exclude_short_pipelines, false, "Hybrid modes: fragment pruning, do not compile pipelines whose code cannot pay off (needs -machine_profile with primitive costs)");
 DEFINE_bool(hybrid_compile_by_query_fragments, false, "Hybrid modes: compile core limit, one reserved CPU per JIT fragment of the query");
 DEFINE_int32(result_precision, 6, "significant digits of the floating-point numbers in the printed result rows (17: exact, for result checks)");
 
@@ -65,7 +68,9 @@ std::vector<std::string> splitCommand(const std::string& command) {
    return elems;
 }
 
-void runQuery(const std::string& q_name, std::unique_ptr<Print> root, PipelineExecutor::ExecutionMode mode, size_t num_threads) {
+/// `alternative`: the original plan of a query whose plan `root` is rewritten for compiled code. It runs instead of
+/// `root` unless `root` is estimated to end before the alternative in the interpreter (QueryExecutor::estimateEnd).
+void runQuery(const std::string& q_name, std::unique_ptr<Print> root, PipelineExecutor::ExecutionMode mode, size_t num_threads, std::unique_ptr<Print> alternative = nullptr) {
    static size_t q_id = 0;
    std::ifstream input("q/" + q_name + ".sql");
    if (!mute && input.is_open()) {
@@ -74,10 +79,21 @@ void runQuery(const std::string& q_name, std::unique_ptr<Print> root, PipelineEx
       std::cout << "Running query\n"
                 << str.str() << std::endl;
    }
-   auto& printer = root->printer;
+   auto* printer = root->printer.get();
    printer->setOstream(std::cout);
    auto control_block = std::make_shared<PipelineExecutor::QueryControlBlock>(std::move(root));
+   PipelineExecutor::QueryControlBlockArc other;
+   auto* other_printer = printer;
+   if (alternative) {
+      other_printer = alternative->printer.get();
+      other_printer->setOstream(std::cout);
+      other = std::make_shared<PipelineExecutor::QueryControlBlock>(std::move(alternative));
+   }
    auto start = std::chrono::steady_clock::now();
+   if (other && QueryExecutor::estimateEnd(*other, mode, num_threads, false) <= QueryExecutor::estimateEnd(*control_block, mode, num_threads)) {
+      control_block = std::move(other);
+      printer = other_printer;
+   }
    auto stats = QueryExecutor::runQuery(control_block, mode, q_name + "_" + std::to_string(q_id++), num_threads);
    auto stop = std::chrono::steady_clock::now();
    std::cout << "Produced " << printer->num_rows << " rows after ";
@@ -94,7 +110,11 @@ int main(int argc, char* argv[]) {
    gflags::SetUsageMessage("inkfuse_runner");
    gflags::ParseCommandLineFlags(&argc, &argv, true);
    inkfuse::hybridCompileByQueryFragments() = FLAGS_hybrid_compile_by_query_fragments;
+   inkfuse::hybridExcludeShortPipelines() = FLAGS_hybrid_exclude_short_pipelines;
    inkfuse::interpreterProfiling() = FLAGS_profile_suboperators;
+   if (!FLAGS_machine_profile.empty()) {
+      inkfuse::machineProfile() = inkfuse::MachineProfile::load(FLAGS_machine_profile);
+   }
 
    std::cout.precision(FLAGS_result_precision);
 
@@ -240,7 +260,14 @@ int main(int argc, char* argv[]) {
                   runQuery("q18", std::move(q), mode, thread_count);
                } else if (split[1] == "q19") {
                   auto q = tpch::q19(*loaded);
-                  runQuery("q19", std::move(q), mode, thread_count);
+                  // Step 2 with the fragment pruning: the plan without the filter split is the alternative.
+                  std::unique_ptr<Print> unsplit;
+                  if (mode == PipelineExecutor::ExecutionMode::HybridROFSimd && hybridExcludeShortPipelines()) {
+                     simdSplitConfig().filter_split = false;
+                     unsplit = tpch::q19(*loaded);
+                     simdSplitConfig().filter_split = true;
+                  }
+                  runQuery("q19", std::move(q), mode, thread_count, std::move(unsplit));
                } else if (split[1] == "q_bigjoin") {
                   auto q = tpch::q_bigjoin(*loaded);
                   runQuery("q_bigjoin", std::move(q), mode, thread_count);

@@ -81,7 +81,12 @@ SimdSplitConfig& simdSplitConfig();
 /// @param estimates estimates of the plan's operators (nullptr, or none for this pipeline's filter: no cut).
 /// @param choice if set, receives the cost-model terms.
 /// @return the index of the marked suboperator, if any.
+/// A pipeline that is already marked keeps its cut: a second call returns it (`choice` is then not filled).
 std::optional<size_t> markSimdSplit(Pipeline& pipe, const PlanEstimates* estimates, SimdCutChoice* choice = nullptr);
+
+/// The cut markSimdSplit marks, or has marked, without changing the pipeline: for the decisions that are made before
+/// a pipeline is set up (PipelineExecutor::jitWork for the fragment pruning).
+std::optional<size_t> simdSplitCut(const Pipeline& pipe, const PlanEstimates* estimates, SimdCutChoice* choice = nullptr);
 
 /// SIMD aggregation (term project, Step 2): the number of groups to keep in registers for the hash aggregation that
 /// `pipe` feeds, 0 if the SIMD aggregation does not apply. It applies if the aggregation packs its group key into

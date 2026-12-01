@@ -6,6 +6,7 @@
 #include "algebra/RelAlgOp.h"
 #include "common/Barrier.h"
 #include "exec/InterruptableJob.h"
+#include "exec/MachineProfile.h"
 #include "exec/runners/CompiledRunner.h"
 #include "exec/runners/PipelineRunner.h"
 #include <atomic>
@@ -32,6 +33,14 @@ struct InterruptableJob;
 /// interpreting during the warm-up and join once the pipeline's code is ready. Other sources (e.g. HashTableSource)
 /// hand every thread its own morsels, there all workers run as before.
 bool& hybridCompileByQueryFragments();
+/// Term project, fragment pruning: the Hybrid modes compile only the pipelines whose code makes the query end
+/// earlier, counting the CPUs their compilation takes from the interpreter. Judged once, before the query runs, from
+/// the schema (rows of the scanned table, widths of the read columns), the plan (suboperators, filters, the group
+/// key of an aggregation read by the pipeline), the estimates of the plan's operators from the table statistics
+/// (algebra/PlanEstimator.h) and the machine profile (machineProfile(), exec/MachineProfile.h; it must contain
+/// primitive costs). The other pipelines run interpreted, and their fragments do not count for the compile core
+/// limit. See QueryExecutor::StepwiseExecutor::prepareQuery.
+bool& hybridExcludeShortPipelines();
 /// Term project: the Interpreted mode records, per interpreted suboperator of a pipeline, the calls, the input and
 /// output rows and the time over all workers (PipelineRecord::subops). Calibration of the pruning cost model; one
 /// clock read per suboperator and morsel. The other modes ignore it.
@@ -98,6 +107,13 @@ struct PipelineExecutor {
       /// Like HybridROF, but the compiled path runs the ROFSimd plan. Term project, Step 2.
       HybridROFSimd,
    };
+
+   /// Term project (general cost model): what setUpFusedAsync hands to the JIT compiler for `pipe` when the
+   /// pipeline runs in `mode` (a hybrid mode counts its compiled path), the input of MachineProfile::compileSeconds.
+   /// The Step 1 and 2 modes compile the probe section too (JIT | JIT); the Step 2 modes count the SIMD split
+   /// setUpFusedAsync marks (or has marked). The pipeline is not changed: the fragment pruning asks before
+   /// the pipeline is set up.
+   static JitWork jitWork(const Pipeline& pipe, ExecutionMode mode, const PlanEstimates* estimates);
 
    /// Create a new pipeline executor.
    /// @param pipe_ the backing pipe to be executed
@@ -180,6 +196,14 @@ struct PipelineExecutor {
             size_t nanos = 0;
          };
          std::vector<SubopProfile> subops;
+         /// Fragment pruning (hybridExcludeShortPipelines()): 0 compiled, 1 pruned (the estimated end of the query is
+         /// not earlier with its code). Set by the QueryExecutor.
+         int compile_excluded = 0;
+         /// What the pruning estimated: the wall time on all workers interpreted and compiled (incl. the fixed
+         /// pipeline time), and when the pipeline's code is ready after the start of the query. -1 if none.
+         double est_wall_microseconds = -1;
+         double est_compiled_wall_microseconds = -1;
+         double est_compile_microseconds = -1;
          /// The runtime tasks that ran after the pipeline (a join's hash table build, an aggregation's merge): their
          /// single-threaded and multi-threaded part. Set by the QueryExecutor.
          size_t runtime_microseconds_st = 0;

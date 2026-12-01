@@ -1,4 +1,5 @@
 #include "exec/PipelineExecutor.h"
+#include "algebra/Aggregation.h"
 #include "algebra/Print.h"
 #include "algebra/SimdSplit.h"
 #include "algebra/suboperators/sinks/FuseChunkSink.h"
@@ -82,6 +83,11 @@ using ROFStrategy = Suboperator::OptimizationProperties::ROFStrategy;
 bool& hybridCompileByQueryFragments() {
    static bool by_query_fragments = false;
    return by_query_fragments;
+}
+
+bool& hybridExcludeShortPipelines() {
+   static bool exclude = false;
+   return exclude;
 }
 
 bool& interpreterProfiling() {
@@ -673,6 +679,57 @@ std::vector<std::thread> PipelineExecutor::setUpFusedAsync(ExecutionMode mode) {
    } else {
       throw std::runtime_error("setUpFusedAsync only supports setting up for Fused and ROF");
    }
+}
+
+JitWork PipelineExecutor::jitWork(const Pipeline& pipe, ExecutionMode mode, const PlanEstimates* estimates) {
+   const auto& subops = pipe.getSubops();
+   JitWork work;
+   work.subops = subops.size();
+   if (mode == ExecutionMode::Fused || mode == ExecutionMode::Hybrid || mode == ExecutionMode::Interpreted) {
+      work.fragments = 1;
+      return work;
+   }
+   const bool simd = mode == ExecutionMode::ROFSimd || mode == ExecutionMode::HybridROFSimd;
+   // Step 1: the new modes compile the probe section too (see setUpFusedAsync).
+   const bool jit_probe = mode != ExecutionMode::ROF;
+   // Step 2: the suboperator setUpFusedAsync cuts the pipeline at.
+   std::optional<size_t> cut;
+   if (simd) {
+      cut = simdSplitCut(pipe, estimates);
+      if (const size_t groups = simdAggGroups(pipe, estimates)) {
+         work.simd_agg_cells = groups * dynamic_cast<const Aggregation&>(*subops.back()->getSourceOp()).stateCount();
+      }
+   }
+   // The JIT intervals of setUpFusedAsync.
+   bool in_vectorized_interval = false;
+   size_t curr_interval_start = 0;
+   for (size_t k = 0; k < subops.size(); ++k) {
+      const auto strategy = subops[k]->getOptimizationProperties().rof_strategy;
+      if (cut && *cut == k) {
+         work.fragments++;
+         work.simd_subops += k - curr_interval_start;
+         curr_interval_start = k;
+      }
+      if (jit_probe) {
+         if (strategy == ROFStrategy::EndVectorized) {
+            work.fragments++;
+            curr_interval_start = k;
+         }
+         continue;
+      }
+      if (strategy == ROFStrategy::BeginVectorized) {
+         in_vectorized_interval = true;
+         work.fragments++;
+      }
+      if (strategy == ROFStrategy::EndVectorized) {
+         curr_interval_start = k + 1;
+         in_vectorized_interval = false;
+      }
+   }
+   if (!in_vectorized_interval) {
+      work.fragments++;
+   }
+   return work;
 }
 
 void PipelineExecutor::cleanUp(size_t thread_id) {
