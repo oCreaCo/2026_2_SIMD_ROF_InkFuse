@@ -48,6 +48,7 @@ struct Join : public RelAlgOp {
    void decay(PipelineDAG& dag) const override;
 
    private:
+   friend struct PlanEstimator;
    void plan();
    void decayPkJoin(PipelineDAG& dag) const;
 

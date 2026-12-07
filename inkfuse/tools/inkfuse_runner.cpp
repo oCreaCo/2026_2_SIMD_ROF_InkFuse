@@ -5,6 +5,7 @@
 #include "gflags/gflags.h"
 #include "interpreter/FragmentCache.h"
 #include "storage/Relation.h"
+#include "storage/TableStatistics.h"
 #include <chrono>
 #include <deque>
 #include <fstream>
@@ -151,6 +152,8 @@ int main(int argc, char* argv[]) {
                auto start = std::chrono::steady_clock::now();
                loaded = tpch::getTPCHSchema();
                helpers::loadDataInto(*loaded, split[1], true);
+               // General cost model: the table statistics, once per loaded database.
+               collectStatistics(*loaded);
                auto end = std::chrono::steady_clock::now();
                std::cout << "Loaded after " << std::chrono::duration_cast<std::chrono::seconds>(end - start).count() << " seconds" << std::endl;
                loaded_name = split[1];

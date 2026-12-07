@@ -2,6 +2,7 @@
 #define INKFUSE_PIPELINEEXECUTOR_H
 
 #include "algebra/Pipeline.h"
+#include "algebra/PlanEstimator.h"
 #include "algebra/RelAlgOp.h"
 #include "common/Barrier.h"
 #include "exec/InterruptableJob.h"
@@ -34,6 +35,9 @@ struct PipelineExecutor {
       RelAlgOpPtr root;
       /// The PipelineDAG that was produced by the algebra tree.
       PipelineDAG dag;
+      /// Term project (general cost model): what the table statistics say about the operators of the plan. Set by
+      /// StepwiseExecutor::prepareQuery for the modes that decide with them, unless it is already set.
+      std::shared_ptr<const PlanEstimates> estimates;
    };
    using QueryControlBlockArc = std::shared_ptr<QueryControlBlock>;
 

@@ -75,6 +75,7 @@ set(RUNTIME_SRC_CC
 # Inkfuse C++ Files - the actual database system: executors, code generation logic, ...
 set(SRC_CC
         "${CMAKE_SOURCE_DIR}/src/algebra/Pipeline.cpp"
+        "${CMAKE_SOURCE_DIR}/src/algebra/PlanEstimator.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/Print.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/Aggregation.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/AggregationMerger.cpp"
@@ -120,6 +121,7 @@ set(SRC_CC
         "${CMAKE_SOURCE_DIR}/src/exec/runners/InterpretedRunner.cpp"
         "${CMAKE_SOURCE_DIR}/src/exec/InterruptableJob.cpp"
         "${CMAKE_SOURCE_DIR}/src/storage/Relation.cpp"
+        "${CMAKE_SOURCE_DIR}/src/storage/TableStatistics.cpp"
         "${CMAKE_SOURCE_DIR}/src/codegen/Expression.cpp"
         "${CMAKE_SOURCE_DIR}/src/codegen/IR.cpp"
         "${CMAKE_SOURCE_DIR}/src/codegen/IRBuilder.cpp"
@@ -247,6 +249,9 @@ ADD_DEFINITIONS( "-D_INKFUSE_OBJECT_DEPENDENCIES=\" \
 # Core inkfuse library, we have to declare it as a shared library
 # in order to make runtime symbols visible during dlopen.
 add_library(inkfuse STATIC ${SRC_CC})
+# Term project (general cost model): the plan estimator runs at the start of every query; its loops over the
+# statistics sample are vectorized with the machine's SIMD width, like the generated code (clang -march=native).
+set_source_files_properties("${CMAKE_SOURCE_DIR}/src/algebra/PlanEstimator.cpp" PROPERTIES COMPILE_OPTIONS "-march=native")
 # We need to expose some of our own symbols within the runtime system, otherwise
 # the compiled code will not find it.
 # target_link_libraries(inkfuse PUBLIC )

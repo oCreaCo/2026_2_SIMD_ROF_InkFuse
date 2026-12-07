@@ -112,6 +112,7 @@ struct ExpressionOp : public RelAlgOp {
       PipelineDAG& dag) const;
 
    private:
+   friend struct PlanEstimator;
    // Output nodes which actually generate columns.
    std::vector<Node*> out;
    /// Compute nodes which have to be evaluated.

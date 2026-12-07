@@ -115,6 +115,8 @@ struct Suboperator {
    /// How many ius does this suboperator depend on?
    size_t getNumSourceIUs() const { return source_ius.size(); }
    const std::vector<const IU*>& getSourceIUs() const { return source_ius; }
+   /// The operator which decayed into this Suboperator.
+   const RelAlgOp* getSourceOp() const { return source; }
    const std::vector<const IU*>& getIUs() const { return provided_ius; }
 
    /// Properties that can influence runtime and code generation behaviour of suboperators.

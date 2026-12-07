@@ -16,6 +16,12 @@ struct Aggregation : public RelAlgOp {
 
    void decay(PipelineDAG& dag) const override;
 
+   /// Term project (Phase 9, compile exclusion): upper bound of the number of groups from the plan.
+   /// 1 without a key, 2^(8 * key bytes) for a fixed-width key shorter than 8 bytes, SIZE_MAX otherwise.
+   size_t maxGroupsFromKeyWidth() const;
+   /// Bytes of one hash table entry (key and aggregate state).
+   size_t entryBytes() const { return key_size + payload_size; }
+
    private:
    /// Plan the aggregation by splitting it into granules.
    void plan(std::vector<AggregateFunctions::Description> description);
@@ -38,6 +44,8 @@ struct Aggregation : public RelAlgOp {
    std::list<IU> out_key_ius;
    /// The result IUs that are produced by the aggregate functions.
    std::list<IU> out_aggregate_ius;
+   /// Term project (TPC-H 22 queries): per result IU the function and its argument, for the plan estimator.
+   std::vector<std::pair<AggregateFunctions::Opcode, const IU*>> out_aggregate_functions;
    /// Void-typed pseudo-IUs that connect the key packing operators with the hash table insert. 
    std::list<IU> pseudo_ius;
    /// Char[]-typed IU to represent the optional packed key of the hash table.
@@ -61,6 +69,7 @@ struct Aggregation : public RelAlgOp {
    friend class AggregationMerger<HashTableSimpleKey>;
    friend class AggregationMerger<HashTableComplexKey>;
    friend class AggregationMerger<HashTableDirectLookup>;
+   friend struct PlanEstimator;
 };
 
 }

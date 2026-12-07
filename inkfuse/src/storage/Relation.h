@@ -12,6 +12,8 @@
 
 namespace inkfuse {
 
+struct TableStatistics;
+
 /// Base column class over a certain type.
 class BaseColumn {
    public:
@@ -135,6 +137,18 @@ class StoredRelation {
 
    /// Add a row to the back of the active bitvector.
    void appendRow();
+
+   /// Term project (general cost model): a foreign key of this relation. The values of `columns` identify the row
+   /// of the relation `table` with the same values in `ref_columns`.
+   struct ForeignKey {
+      std::vector<std::string> columns;
+      std::string table;
+      std::vector<std::string> ref_columns;
+   };
+   std::vector<ForeignKey> foreign_keys;
+   /// Term project (general cost model): statistics of the loaded rows (storage/TableStatistics.h).
+   /// nullptr until `collectStatistics` ran.
+   std::shared_ptr<const TableStatistics> statistics;
 
    private:
    /// Backing columns.

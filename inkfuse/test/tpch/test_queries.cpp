@@ -1,8 +1,11 @@
+#include "algebra/Aggregation.h"
+#include "algebra/suboperators/ColumnFilter.h"
 #include "algebra/suboperators/sinks/CountingSink.h"
 #include "common/Helpers.h"
 #include "common/TPCH.h"
 #include "exec/QueryExecutor.h"
 #include "gtest/gtest.h"
+#include "storage/TableStatistics.h"
 
 namespace inkfuse {
 
@@ -120,6 +123,49 @@ INSTANTIATE_TEST_CASE_P(
    [](const ::testing::TestParamInfo<std::tuple<std::string, PipelineExecutor::ExecutionMode>>& info) -> std::string {
       return std::get<0>(info.param) + "_mode_" + std::to_string(static_cast<uint8_t>(std::get<1>(info.param)));
    });
+
+// The first filter of a pipeline, nullptr if it has none.
+const Suboperator* firstFilter(const Pipeline& pipe) {
+   for (const auto& subop : pipe.getSubops()) {
+      if (dynamic_cast<const ColumnFilterScope*>(subop.get())) {
+         return subop.get();
+      }
+   }
+   return nullptr;
+}
+
+// The plan estimator on statistics whose sample holds every row of the test data: the estimates are exact.
+TEST(PlanEstimatorTest, full_sample) {
+   Schema schema = tpch::getTPCHSchema();
+   helpers::loadDataInto(schema, "test/tpch/testdata", true);
+   collectStatistics(schema, 1024, 32);
+   // The groups of the query's aggregation are the rows of its result (Q3 has no more than its LIMIT).
+   for (const std::string query : {"q1", "q3", "q4", "q5"}) {
+      PipelineExecutor::QueryControlBlock control_block(generator_map.at(query)(schema));
+      const PlanEstimates estimates = estimatePlan(*control_block.root);
+      size_t aggregations = 0;
+      for (const auto& [op, est] : estimates) {
+         if (dynamic_cast<const Aggregation*>(op)) {
+            EXPECT_TRUE(est.known) << query;
+            EXPECT_DOUBLE_EQ(est.rows_out, static_cast<double>(expected_rows.at(query))) << query;
+            aggregations++;
+         }
+      }
+      EXPECT_EQ(aggregations, 1) << query;
+   }
+   // Q6: the filter on l_shipdate (range), l_discount (range) and l_quantity is four branches of the fused loop
+   // (the two bounds of a float column stay two branches), each reached by the rows that pass the ones before.
+   PipelineExecutor::QueryControlBlock q6(generator_map.at("q6")(schema));
+   const PlanEstimates estimates = estimatePlan(*q6.root);
+   const OpEstimate& filter = estimates.at(firstFilter(*q6.dag.getPipelines()[0])->getSourceOp());
+   ASSERT_EQ(filter.branches.size(), 4);
+   EXPECT_DOUBLE_EQ(filter.branches[0].reach, 1.0);
+   for (size_t k = 1; k < 4; ++k) {
+      EXPECT_NEAR(filter.branches[k].reach, filter.branches[k - 1].reach * filter.branches[k - 1].pass, 1e-12);
+   }
+   EXPECT_NEAR(filter.passRate(), filter.branches[3].reach * filter.branches[3].pass, 1e-12);
+   EXPECT_GT(filter.passRate(), 0);
+}
 }
 
 }

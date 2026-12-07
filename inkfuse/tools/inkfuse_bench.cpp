@@ -4,6 +4,7 @@
 #include "exec/QueryExecutor.h"
 #include "gflags/gflags.h"
 #include "interpreter/FragmentCache.h"
+#include "storage/TableStatistics.h"
 #include <chrono>
 #include <fstream>
 #include <iomanip>
@@ -105,6 +106,9 @@ int main(int argc, char* argv[]) {
       helpers::loadDataInto(schema, "data", true);
       auto end = std::chrono::steady_clock::now();
       std::cout << "Loaded after " << std::chrono::duration_cast<std::chrono::seconds>(end - start).count() << " seconds" << std::endl;
+      // General cost model: the table statistics, once per loaded database.
+      collectStatistics(schema);
+      std::cout << "Table statistics after " << std::chrono::duration<double>(std::chrono::steady_clock::now() - end).count() << " seconds" << std::endl;
    }
 
    // If we are collecting perf events, set up the collector.

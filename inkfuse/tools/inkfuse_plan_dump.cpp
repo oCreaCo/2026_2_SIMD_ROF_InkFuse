@@ -4,13 +4,18 @@
 // ColumnFilterLogics) it repipes [0, k[ and [k, n[ with `repipeRequired`, the same call the ROF
 // backend uses, prints the boundary IUs and writes the generated C of both fragments.
 #include "algebra/CompilationContext.h"
+#include "algebra/Aggregation.h"
 #include "algebra/Pipeline.h"
+#include "algebra/PlanEstimator.h"
 #include "algebra/suboperators/ColumnFilter.h"
 #include "algebra/suboperators/sinks/FuseChunkSink.h"
 #include "codegen/backend_c/BackendC.h"
+#include "common/Helpers.h"
 #include "common/TPCH.h"
 #include "exec/PipelineExecutor.h"
 #include "gflags/gflags.h"
+#include "storage/TableStatistics.h"
+#include <chrono>
 #include <cxxabi.h>
 #include <filesystem>
 #include <fstream>
@@ -19,6 +24,11 @@
 
 DEFINE_string(queries, "q6,q19", "comma separated TPC-H queries");
 DEFINE_string(out, "plan_dump", "output directory for the generated C fragments");
+DEFINE_string(data, "", "directory with the .tbl files: load them and collect the table statistics");
+DEFINE_int32(sample_runs, 128, "with -data: runs of the statistics sample per relation");
+DEFINE_int32(sample_run_length, 32, "with -data: consecutive rows per run of the statistics sample");
+DEFINE_string(sample_seeds, "42", "with -data: seed of the statistics sample; -estimates takes a comma separated list and prints one section per seed");
+DEFINE_bool(estimates, false, "instead of simulating cuts, print what the plan estimator derives from the table statistics for every pipeline (needs -data)");
 
 namespace {
 
@@ -110,15 +120,99 @@ void dumpFragment(const Pipeline& pipe, size_t start, size_t end, const std::str
    std::filesystem::copy_file("/tmp/" + name + ".c", FLAGS_out + "/" + name + ".c", std::filesystem::copy_options::overwrite_existing);
 }
 
+/// The estimates of the plan estimator per pipeline, in the line formats of the earlier per-query statistics files:
+///   rows <query> <pipeline> <input rows>
+///   sel <query> <pipeline> {<pass rate of every filter, in pipeline order; ? if unknown>}
+///   cut <query> <pipeline> <pass rate> <#branches> {<reach> <pass> <transitions>}   (first filter with branches)
+///   trans <query> <pipeline> <transitions of the whole predicate of that filter>
+///   groups <query> <pipeline> <groups of the pipeline's aggregation>
+void dumpEstimates(const std::string& q, PipelineExecutor::QueryControlBlock& control_block) {
+   const auto start = std::chrono::steady_clock::now();
+   const PlanEstimates estimates = estimatePlan(*control_block.root);
+   const double micros = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+   // Repeated: without the first touch of the sample and of the allocator.
+   const auto again = std::chrono::steady_clock::now();
+   for (size_t k = 0; k < 20; ++k) {
+      estimatePlan(*control_block.root);
+   }
+   const double warm = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - again).count() / 20;
+   std::cout << "# " << q << ": estimated in " << micros << " us (repeated: " << warm << " us)\n";
+   const auto& pipes = control_block.dag.getPipelines();
+   for (size_t p = 0; p < pipes.size(); ++p) {
+      const auto& subops = pipes[p]->getSubops();
+      auto find = [&](const Suboperator& op) -> const OpEstimate* {
+         auto it = estimates.find(op.getSourceOp());
+         return it == estimates.end() ? nullptr : &it->second;
+      };
+      if (const OpEstimate* source = find(*subops[0])) {
+         std::cout << "rows " << q << " " << p << " " << source->rows_out << "\n";
+      }
+      std::stringstream sel;
+      bool cut_printed = false;
+      for (const auto& op : subops) {
+         if (!dynamic_cast<const ColumnFilterScope*>(op.get())) {
+            continue;
+         }
+         const OpEstimate* est = find(*op);
+         if (!est || !est->known) {
+            sel << " ?";
+            continue;
+         }
+         sel << " " << est->passRate();
+         if (!cut_printed && !est->branches.empty()) {
+            std::cout << "cut " << q << " " << p << " " << est->passRate() << " " << est->branches.size();
+            for (const auto& branch : est->branches) {
+               std::cout << " " << branch.reach << " " << branch.pass << " " << branch.transitions;
+            }
+            std::cout << "\ntrans " << q << " " << p << " " << est->transitionRate() << "\n";
+            cut_printed = true;
+         }
+      }
+      if (!sel.str().empty()) {
+         std::cout << "sel " << q << " " << p << sel.str() << "\n";
+      }
+      if (dynamic_cast<const Aggregation*>(subops.back()->getSourceOp())) {
+         const OpEstimate* est = find(*subops.back());
+         std::cout << "groups " << q << " " << p << " " << (est && est->known ? std::to_string(est->rows_out) : "?") << "\n";
+      }
+   }
+}
+
 }
 
 int main(int argc, char* argv[]) {
    gflags::ParseCommandLineFlags(&argc, &argv, true);
    std::filesystem::create_directories(FLAGS_out);
    auto schema = tpch::getTPCHSchema();
+   std::vector<std::string> query_names;
    std::stringstream qs(FLAGS_queries);
    std::string q;
    while (std::getline(qs, q, ',')) {
+      query_names.push_back(q);
+   }
+   if (!FLAGS_data.empty()) {
+      helpers::loadDataInto(schema, FLAGS_data, true);
+      std::stringstream seeds(FLAGS_sample_seeds);
+      std::string seed;
+      while (std::getline(seeds, seed, ',')) {
+         const auto start = std::chrono::steady_clock::now();
+         collectStatistics(schema, FLAGS_sample_runs, FLAGS_sample_run_length, std::stoull(seed));
+         std::cerr << "statistics collected in " << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << " s\n";
+         if (!FLAGS_estimates) {
+            break;
+         }
+         std::cout << "## seed " << seed << "\n";
+         for (const auto& name : query_names) {
+            names.clear();
+            PipelineExecutor::QueryControlBlock control_block(queries.at(name)(schema));
+            dumpEstimates(name, control_block);
+         }
+      }
+   }
+   if (FLAGS_estimates) {
+      return 0;
+   }
+   for (const auto& q : query_names) {
       names.clear();
       auto control_block = std::make_shared<PipelineExecutor::QueryControlBlock>(queries.at(q)(schema));
       const auto& pipes = control_block->dag.getPipelines();

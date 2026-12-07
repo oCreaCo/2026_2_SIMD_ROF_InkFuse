@@ -129,6 +129,19 @@ void Aggregation::plan(std::vector<AggregateFunctions::Description> description)
       auto& out_iu = out_aggregate_ius.emplace_back(entry.result_type);
       output_ius.push_back(&out_iu);
    }
+   for (const auto& func : description) {
+      out_aggregate_functions.emplace_back(func.code, &func.agg_iu);
+   }
+}
+
+size_t Aggregation::maxGroupsFromKeyWidth() const {
+   if (key_size == 0) {
+      return 1;
+   }
+   if (requires_complex_ht || key_size >= 8) {
+      return SIZE_MAX;
+   }
+   return size_t{1} << (8 * key_size);
 }
 
 void Aggregation::decay(PipelineDAG& dag) const {

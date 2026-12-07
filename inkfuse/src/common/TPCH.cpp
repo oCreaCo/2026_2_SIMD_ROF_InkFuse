@@ -175,6 +175,21 @@ Schema getTPCHSchema() {
    schema.emplace("partsupp", tablePartsupp());
    schema.emplace("nation", tableNation());
    schema.emplace("region", tableRegion());
+   // Foreign keys (term project, general cost model): the statistics sample follows them.
+   schema.at("lineitem")->foreign_keys = {
+      {{"l_orderkey"}, "orders", {"o_orderkey"}},
+      {{"l_partkey"}, "part", {"p_partkey"}},
+      {{"l_suppkey"}, "supplier", {"s_suppkey"}},
+      {{"l_partkey", "l_suppkey"}, "partsupp", {"ps_partkey", "ps_suppkey"}},
+   };
+   schema.at("partsupp")->foreign_keys = {
+      {{"ps_partkey"}, "part", {"p_partkey"}},
+      {{"ps_suppkey"}, "supplier", {"s_suppkey"}},
+   };
+   schema.at("orders")->foreign_keys = {{{"o_custkey"}, "customer", {"c_custkey"}}};
+   schema.at("customer")->foreign_keys = {{{"c_nationkey"}, "nation", {"n_nationkey"}}};
+   schema.at("supplier")->foreign_keys = {{{"s_nationkey"}, "nation", {"n_nationkey"}}};
+   schema.at("nation")->foreign_keys = {{{"n_regionkey"}, "region", {"r_regionkey"}}};
    return schema;
 }
 

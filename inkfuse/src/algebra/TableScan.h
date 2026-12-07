@@ -16,6 +16,7 @@ struct TableScan : public RelAlgOp {
    void decay(PipelineDAG& dag) const override;
 
    private:
+   friend struct PlanEstimator;
    // The relation which to read from.
    StoredRelation& rel;
    // Columns to be read.

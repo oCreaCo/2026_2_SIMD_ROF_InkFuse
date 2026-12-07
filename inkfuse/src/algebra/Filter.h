@@ -14,6 +14,7 @@ struct Filter : RelAlgOp {
    void decay(PipelineDAG& dag) const override;
 
    private:
+   friend struct PlanEstimator;
    Filter(std::vector<std::unique_ptr<RelAlgOp>> children_, std::string name, std::vector<const IU*> redefined_, const IU& filter_iu_);
 
    /// Output filter IU of boolean type.
