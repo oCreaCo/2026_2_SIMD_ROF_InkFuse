@@ -70,7 +70,8 @@ std::unordered_map<std::string, size_t> expected_rows{
    {"q10", 45},
    {"q11", 0},
    {"q12", 2},
-   {"q13", 26},
+   // Term project: 26 upstream, where the outer join lost the row of the customers without order (c_count = 0).
+   {"q13", 27},
    {"q14", 1},
    {"q17", 0},
    {"q2", 0},
@@ -110,7 +111,7 @@ INSTANTIATE_TEST_CASE_P(
    tpch_queries,
    TPCHQueriesTestT,
    ::testing::Combine(
-      ::testing::Values("q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10", "q11", "q12", "q14", "q15", "q16", "q17", "q18", "q19", "q20", "q21", "q22", "l_count", "q_bigjoin", "l_point"),
+      ::testing::Values("q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10", "q11", "q12", "q13", "q14", "q15", "q16", "q17", "q18", "q19", "q20", "q21", "q22", "l_count", "q_bigjoin", "l_point"),
       ::testing::Values(
          PipelineExecutor::ExecutionMode::Fused,
          PipelineExecutor::ExecutionMode::Interpreted,

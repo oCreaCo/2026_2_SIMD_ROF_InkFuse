@@ -107,6 +107,8 @@ void HashTableSource<HashTable>::open(CompilationContext& context) {
          // as the actual number of bytes might be unknown at compilation time.
          std::vector<IR::ExprPtr> args;
          // TODO(benjamin): properly resolve the byte count through a runtime parameter.
+         // Term project: the memory is zero (MemoryRegion::alloc hands out fresh value-initialized regions): the
+         // probe columns of a row without match are zero. Join rejects an outer join with more than 5 bytes.
          args.push_back(IR::ConstExpr::build(IR::UI<8>::build(5)));
          auto alloc_call = IR::InvokeFctExpr::build(*fct, std::move(args));
          preamble_stmts.emplace_back(IR::AssignmentStmt::build(*declare, std::move(alloc_call)));

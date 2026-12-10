@@ -72,13 +72,13 @@ RuntimeFunctionSubopFragmentizer::RuntimeFunctionSubopFragmentizer() {
          const auto& op = pipe.attachSuboperator(RuntimeFunctionSubop::htLookupWithHash<AtomicHashTable<SimpleKeyComparator>, false>(nullptr, result, key, hash, nullptr));
          name = op.id();
       }
-      {
-         // Term project: lookup of an anti join.
+      for (const char* variant : {"_anti", "_outer"}) {
+         // Term project: lookup of an anti join and of a left outer join.
          auto& [name, pipe] = pipes.emplace_back();
          const auto& hash = generated_ius.emplace_back(IR::UnsignedInt::build(8));
          const auto& key = generated_ius.emplace_back(in_type);
          const auto& result = generated_ius.emplace_back(IR::Pointer::build(IR::Char::build()));
-         const auto& op = pipe.attachSuboperator(RuntimeFunctionSubop::htLookupWithHash<AtomicHashTable<SimpleKeyComparator>, false>(nullptr, result, key, hash, nullptr, nullptr, true));
+         const auto& op = pipe.attachSuboperator(RuntimeFunctionSubop::htLookupWithHash<AtomicHashTable<SimpleKeyComparator>, false>(nullptr, result, key, hash, nullptr, nullptr, variant));
          name = op.id();
       }
       {

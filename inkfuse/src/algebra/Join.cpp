@@ -34,11 +34,14 @@ void allocHashTable(
       total_slots);
 }
 
+/// `outer` (term project): the table of a left outer join. Its rows carry a mark that the probe sets on a match
+/// (AtomicHashTable::insertOuter, lookupOuter); the rows without mark are produced after the probe.
 void materializedTupleToHashTable(
    size_t slot_size,
    size_t thread_id,
    TupleMaterializerState& mat,
-   AtomicHashTableState<SimpleKeyComparator>& ht_state) {
+   AtomicHashTableState<SimpleKeyComparator>& ht_state,
+   bool outer) {
    assert(ht_state.hash_table);
    assert(!mat.handles.empty());
    assert(mat.handles.size() == mat.materializers.size());
@@ -59,7 +62,11 @@ void materializedTupleToHashTable(
                curr_tuple_hash_it += slot_size;
             }
             for (size_t batch_idx = 0; batch_idx < curr_batch_size; ++batch_idx) {
-               ht_state.hash_table->insert<false>(curr_tuple, hashes[batch_idx]);
+               if (outer) {
+                  ht_state.hash_table->insertOuter<false>(curr_tuple, hashes[batch_idx]);
+               } else {
+                  ht_state.hash_table->insert<false>(curr_tuple, hashes[batch_idx]);
+               }
                curr_tuple += slot_size;
             }
             // Move to the next tuple.
@@ -116,6 +123,20 @@ void Join::plan() {
    if (type == JoinType::Anti && !payload_left.empty()) {
       // There is no matching build row to take a payload from.
       throw std::runtime_error("An anti join has no payload on the build side.");
+   }
+   if (type == JoinType::LeftOuter) {
+      size_t probe_row = 0;
+      for (const IU* iu : keys_right) {
+         probe_row += iu->type->numBytes();
+      }
+      for (const IU* iu : payload_right) {
+         probe_row += iu->type->numBytes();
+      }
+      if (probe_row > 5) {
+         // A build row without match gets the probe columns of a row of zero bytes, which the source of the
+         // continuation allocates with a fixed size (HashTableSource::open).
+         throw std::runtime_error("A left outer join supports at most 5 bytes of probe columns.");
+      }
    }
 
    // Set up the right side output IUs.
@@ -224,7 +245,8 @@ void Join::decayPkJoin(inkfuse::PipelineDAG& dag) const {
                                                                           key_size_left + payload_size_left,
                                                                           thread_id,
                                                                           mat_state,
-                                                                          ht_state); },
+                                                                          ht_state,
+                                                                          type == JoinType::LeftOuter); },
       });
    {
       // Step 2: Construct the probe pipeline.
@@ -280,7 +302,11 @@ void Join::decayPkJoin(inkfuse::PipelineDAG& dag) const {
          } else if (type == JoinType::Anti) {
             // Term project: the lookup returns the packed probe key for a key that is not in the table, and null for
             // one that is. The filter below then keeps the rows without match, and the "build side" unpacks the probe key.
-            probe_pipe.attachSuboperator(RuntimeFunctionSubop::htLookupWithHash<AtomicHashTable<SimpleKeyComparator>, false>(this, *lookup_right, *scratch_pad_right, *hash_right, /* prefetch_pseudo = */ nullptr, &ht_state, /* anti = */ true));
+            probe_pipe.attachSuboperator(RuntimeFunctionSubop::htLookupWithHash<AtomicHashTable<SimpleKeyComparator>, false>(this, *lookup_right, *scratch_pad_right, *hash_right, /* prefetch_pseudo = */ nullptr, &ht_state, "_anti"));
+         } else if (type == JoinType::LeftOuter) {
+            // Term project (Q13): the lookup marks the build row it finds. Upstream used the regular lookup on a table
+            // built by the regular insert, where the mark bit the continuation reads is a bit of the hash.
+            probe_pipe.attachSuboperator(RuntimeFunctionSubop::htLookupWithHash<AtomicHashTable<SimpleKeyComparator>, false>(this, *lookup_right, *scratch_pad_right, *hash_right, /* prefetch_pseudo = */ nullptr, &ht_state, "_outer"));
          } else {
             // Regular lookup that does not disable slots.
             probe_pipe.attachSuboperator(RuntimeFunctionSubop::htLookupWithHash<AtomicHashTable<SimpleKeyComparator>, false>(this, *lookup_right, *scratch_pad_right, *hash_right, /* prefetch_pseudo = */ nullptr, &ht_state));
@@ -291,6 +317,8 @@ void Join::decayPkJoin(inkfuse::PipelineDAG& dag) const {
          // If this is a left outer join we need to add a continuation to the pipeline.
          // We will have to replicate all suboperators after this one down the line and attach
          // a new HashTableSouce.
+         // Term project: the continuation produces the build rows without mark. Their probe columns are unpacked
+         // from a row of zero bytes, so a probe column that is never zero tells the two kinds of rows apart.
          Pipeline& continuation = dag.attachContinuation();
          continuation.attachSuboperator(AtomicHashTableSource::buildForOuterJoin(this, *lookup_right, *scratch_pad_right, &ht_state));
       }

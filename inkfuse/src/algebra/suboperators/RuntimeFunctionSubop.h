@@ -63,16 +63,16 @@ struct RuntimeFunctionSubop : public TemplatedSuboperator<RuntimeFunctionSubopSt
    }
 
    /// Build a hash table lookup function.
-   /// `anti` (term project, anti join): the lookup returns the key if it is not in the table and null if it is.
+   /// `variant` (term project) picks another lookup of the runtime:
+   /// "_anti" (anti join): returns the key if it is not in the table and null if it is,
+   /// "_outer" (left outer join): marks the row it finds, so the rows without match can be produced afterwards.
    template <class HashTable, bool disable_slot>
-   static std::unique_ptr<RuntimeFunctionSubop> htLookupWithHash(const RelAlgOp* source, const IU& pointers_, const IU& key_, const IU& hash_, const IU* prefetch_pseudo_, DefferredStateInitializer* state_init_ = nullptr, bool anti = false) {
+   static std::unique_ptr<RuntimeFunctionSubop> htLookupWithHash(const RelAlgOp* source, const IU& pointers_, const IU& key_, const IU& hash_, const IU* prefetch_pseudo_, DefferredStateInitializer* state_init_ = nullptr, const std::string& variant = "") {
       std::string fct_name = "ht_" + HashTable::ID + "_lookup_with_hash";
       if constexpr (disable_slot) {
          fct_name += "_disable";
       }
-      if (anti) {
-         fct_name += "_anti";
-      }
+      fct_name += variant;
       std::vector<const IU*> in_ius{&key_, &hash_};
       if (prefetch_pseudo_) {
          in_ius.push_back(prefetch_pseudo_);

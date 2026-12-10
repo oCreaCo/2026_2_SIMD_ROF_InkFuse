@@ -267,6 +267,17 @@ Pipeline& PipelineDAG::getCurrentPipeline() const {
 }
 
 Pipeline& PipelineDAG::buildNewPipeline() {
+   if (!continuations.empty()) {
+      // Term project (Q13): the continuations feed the sink of the current pipeline too, so the tasks of that sink
+      // (the merge of an aggregation) have to wait for them. Upstream ran them in between: with several threads
+      // the rows of a continuation reached a thread local table that was merged already and were lost.
+      const size_t curr_pipe = pipelines.size() - 1;
+      for (auto& task : runtime_tasks) {
+         if (task.after_pipe == curr_pipe) {
+            task.after_pipe = curr_pipe + continuations.size();
+         }
+      }
+   }
    for (auto& [subop_idx, pipe] : continuations) {
       // Attach the pipeline continuations.
       assert(!pipelines.empty());

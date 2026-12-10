@@ -1123,7 +1123,9 @@ std::unique_ptr<Print> q13(const Schema& schema) {
    auto orders_scan = TableScan::build(*orders_rel, orders_cols, "scan_orders");
    auto& orders_scan_ref = *orders_scan;
 
-   // Evaluate the o_comment expression and project constant NULL byte -> always 0.
+   // Evaluate the o_comment expression and project a constant byte.
+   // Term project: the byte is 1 (upstream: 0). A customer without order gets the probe columns of a row of zero
+   // bytes from the outer join, so the byte tells whether a joined row has an order.
    std::vector<ExpressionOp::NodePtr> pred_nodes;
    auto o_custkey_ref = pred_nodes.emplace_back(std::make_unique<IURefNode>(
                                                    orders_scan_ref.getOutput()[0]))
@@ -1134,13 +1136,15 @@ std::unique_ptr<Print> q13(const Schema& schema) {
    auto p_null_byte = pred_nodes.emplace_back(
                                    std::make_unique<ComputeNode>(
                                       ComputeNode::Type::Constant,
-                                      IR::UI<1>::build(0),
+                                      IR::UI<1>::build(1),
                                       o_custkey_ref))
                          .get();
    auto p_container_pred = pred_nodes.emplace_back(
                                         std::make_unique<ComputeNode>(
                                            ComputeNode::Type::NotLikeTokens,
-                                           IR::StringList::build({"special", "request"}),
+                                           // Term project: upstream had "request", which also drops the comments
+                                           // that end in a cut off "special request".
+                                           IR::StringList::build({"special", "requests"}),
                                            o_comment_ref))
                               .get();
    std::vector<RelAlgOpPtr> children_expr;
@@ -1189,14 +1193,28 @@ std::unique_ptr<Print> q13(const Schema& schema) {
    auto& join_ref = *join;
    assert(join_ref.getOutput().size() == 3);
 
+   // Term project: count(o_orderkey) does not count the row of a customer without order. It is the sum of the
+   // byte from above (upstream counted the rows, which makes c_count 1 for these customers).
+   std::vector<ExpressionOp::NodePtr> count_nodes;
+   auto has_order_ref = count_nodes.emplace_back(std::make_unique<IURefNode>(join_ref.getOutput()[2])).get();
+   auto has_order = count_nodes.emplace_back(std::make_unique<ComputeNode>(IR::SignedInt::build(4), has_order_ref)).get();
+   std::vector<RelAlgOpPtr> count_children;
+   count_children.push_back(std::move(join));
+   auto count_expr = ExpressionOp::build(
+      std::move(count_children),
+      "has_order",
+      std::vector<Node*>{has_order},
+      std::move(count_nodes));
+   auto& count_ref = *count_expr;
+
    // 4. Aggregate 1.
    std::vector<RelAlgOpPtr> agg_1_children;
-   agg_1_children.push_back(std::move(join));
+   agg_1_children.push_back(std::move(count_expr));
    std::vector<const IU*> group_by_1{
       join_ref.getOutput()[0],
    };
    std::vector<AggregateFunctions::Description> aggregates_1{
-      {*join_ref.getOutput()[1], AggregateFunctions::Opcode::Count}};
+      {*count_ref.getOutput()[0], AggregateFunctions::Opcode::Sum}};
    auto agg_1 = Aggregation::build(
       std::move(agg_1_children),
       "agg",
