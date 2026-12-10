@@ -9,7 +9,10 @@
 #include <deque>
 #include <fstream>
 #include <iostream>
+#include <unordered_map>
 #include <vector>
+
+DEFINE_int32(result_precision, 6, "significant digits of the floating-point numbers in the printed result rows (17: exact, for result checks)");
 
 namespace {
 
@@ -30,6 +33,14 @@ run q<N> [mode <ExecMode>] - run TPC-H query <N> on the loaded sf<X>
 )";
 
 bool mute = false;
+
+/// Term project: the TPC-H queries upstream does not have (TPCH22.cpp).
+const std::unordered_map<std::string, std::unique_ptr<Print> (*)(const Schema&)> added_queries{
+   {"q10", tpch::q10},
+   {"q11", tpch::q11},
+   {"q12", tpch::q12},
+   {"q17", tpch::q17},
+};
 
 std::vector<std::string> splitCommand(const std::string& command) {
    std::vector<std::string> elems;
@@ -69,6 +80,8 @@ void runQuery(const std::string& q_name, std::unique_ptr<Print> root, PipelineEx
 int main(int argc, char* argv[]) {
    gflags::SetUsageMessage("inkfuse_runner");
    gflags::ParseCommandLineFlags(&argc, &argv, true);
+
+   std::cout.precision(FLAGS_result_precision);
 
    std::cout << "Starting Up ..." << std::endl;
 
@@ -210,6 +223,8 @@ int main(int argc, char* argv[]) {
                } else if (split[1] == "l_point") {
                   auto q = tpch::l_point(*loaded);
                   runQuery("l_point", std::move(q), mode, thread_count);
+               } else if (auto added = added_queries.find(split[1]); added != added_queries.end()) {
+                  runQuery(split[1], added->second(*loaded), mode, thread_count);
                } else {
                   std::cout << "Unrecognized query - we only support {q1, q3, q4, q5, q6, q13, q14, q18, q19, l_count, l_point}\n";
                }

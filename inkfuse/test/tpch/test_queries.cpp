@@ -35,8 +35,12 @@ const std::unordered_map<std::string, FunctionT> generator_map{
    {"q4", tpch::q4},
    {"q5", tpch::q5},
    {"q6", tpch::q6},
+   {"q10", tpch::q10},
+   {"q11", tpch::q11},
+   {"q12", tpch::q12},
    {"q13", tpch::q13},
    {"q14", tpch::q14},
+   {"q17", tpch::q17},
    {"q18", tpch::q18},
    {"q19", tpch::q19},
    {"q_bigjoin", tpch::q_bigjoin},
@@ -52,8 +56,14 @@ std::unordered_map<std::string, size_t> expected_rows{
    // One result for JAPAN
    {"q5", 1},
    {"q6", 1},
+   // Term project: the row counts of the added queries are those of DuckDB on the test data
+   // (reproduce/sql/q<N>.sql). An aggregate without group keys over no rows returns no row (q17, like q19).
+   {"q10", 45},
+   {"q11", 0},
+   {"q12", 2},
    {"q13", 26},
    {"q14", 1},
+   {"q17", 0},
    {"q18", 0},
    {"q19", 0},
    {"q_bigjoin", 1},
@@ -80,7 +90,7 @@ INSTANTIATE_TEST_CASE_P(
    tpch_queries,
    TPCHQueriesTestT,
    ::testing::Combine(
-      ::testing::Values("q1", "q3", "q4", "q5", "q6", "q14", "q18", "q19", "l_count", "q_bigjoin", "l_point"),
+      ::testing::Values("q1", "q3", "q4", "q5", "q6", "q10", "q11", "q12", "q14", "q17", "q18", "q19", "l_count", "q_bigjoin", "l_point"),
       ::testing::Values(
          PipelineExecutor::ExecutionMode::Fused,
          PipelineExecutor::ExecutionMode::Interpreted,

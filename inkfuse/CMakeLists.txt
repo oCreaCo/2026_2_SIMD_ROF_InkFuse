@@ -135,6 +135,7 @@ set(SRC_CC
         "${CMAKE_SOURCE_DIR}/src/common/Barrier.cpp"
         "${CMAKE_SOURCE_DIR}/src/common/Helpers.cpp"
         "${CMAKE_SOURCE_DIR}/src/common/TPCH.cpp"
+        "${CMAKE_SOURCE_DIR}/src/common/TPCH22.cpp"
         "${CMAKE_SOURCE_DIR}/src/interpreter/AggregationFragmentizer.cpp"
         "${CMAKE_SOURCE_DIR}/src/interpreter/ColumnFilterFragmentizer.cpp"
         "${CMAKE_SOURCE_DIR}/src/interpreter/FragmentCache.cpp"

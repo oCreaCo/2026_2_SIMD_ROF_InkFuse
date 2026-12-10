@@ -137,6 +137,16 @@ StoredRelationPtr tableSupplier() {
    return rel;
 }
 
+StoredRelationPtr tablePartsupp() {
+   auto rel = std::make_unique<StoredRelation>();
+   rel->attachPODColumn("ps_partkey", t_i4);
+   rel->attachPODColumn("ps_suppkey", t_i4);
+   rel->attachPODColumn("ps_availqty", t_i4);
+   rel->attachPODColumn("ps_supplycost", t_f8);
+   // ps_comment is not loaded, like l_comment: no query reads it.
+   return rel;
+}
+
 StoredRelationPtr tableNation() {
    auto rel = std::make_unique<StoredRelation>();
    rel->attachPODColumn("n_nationkey", t_i4);
@@ -162,6 +172,7 @@ Schema getTPCHSchema() {
    schema.emplace("customer", tableCustomer());
    schema.emplace("part", tablePart());
    schema.emplace("supplier", tableSupplier());
+   schema.emplace("partsupp", tablePartsupp());
    schema.emplace("nation", tableNation());
    schema.emplace("region", tableRegion());
    return schema;

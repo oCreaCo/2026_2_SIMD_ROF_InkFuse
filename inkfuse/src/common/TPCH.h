@@ -35,6 +35,16 @@ std::unique_ptr<Print> q18(const Schema& schema);
 /// Large computational graphs.
 std::unique_ptr<Print> q19(const Schema& schema);
 
+/// Term project: the TPC-H queries upstream does not have (TPCH22.cpp). Query text: reproduce/sql/q<N>.sql.
+/// Returned items: revenue per customer, joined back to customer and nation.
+std::unique_ptr<Print> q10(const Schema& schema);
+/// Important stock: aggregate with a HAVING against a scalar subquery.
+std::unique_ptr<Print> q11(const Schema& schema);
+/// Shipping modes: selective lineitem filter, join with orders, CASE WHEN counts.
+std::unique_ptr<Print> q12(const Schema& schema);
+/// Small-quantity-order revenue: correlated subquery as aggregate and join back.
+std::unique_ptr<Print> q17(const Schema& schema);
+
 /// Some interesting custom queries. See /tpch for query text.
 std::unique_ptr<Print> q_bigjoin(const Schema& schema);
 std::unique_ptr<Print> l_count(const Schema& schema);
