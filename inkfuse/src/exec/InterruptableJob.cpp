@@ -19,6 +19,10 @@ InterruptableJob::InterruptableJob() {
 }
 
 InterruptableJob::~InterruptableJob() noexcept(false) {
+   // Term project (Phase 0): close the pidfd of the job too. Upstream leaked it, one per compiled fragment.
+   if (fd_process != -1 && close(fd_process) == -1) {
+      throw std::runtime_error("Unable to close pidfd.");
+   }
    int exit = close(fd_event);
    if (exit == -1) {
       throw std::runtime_error("Unable to close eventfd.");
@@ -119,6 +123,8 @@ int Command::run(const char* command[], InterruptableJob& interrupt) {
       }
    }
 
+   // Term project (Phase 0): close the stdout and stderr pipes of the process. Upstream leaked them.
+   subprocess_destroy(&bash_process);
    return exit_code;
 }
 
@@ -158,6 +164,8 @@ int Command::runShell(const std::string& command, InterruptableJob& interrupt) {
       throw std::runtime_error("Waiting for InterruptableJob failed.");
    };
    auto stop = std::chrono::steady_clock::now();
+   // Term project (Phase 0): close the stdout and stderr pipes of the process. Upstream leaked them.
+   subprocess_destroy(&shell_process);
    return exit_code;
 }
 
