@@ -11,6 +11,9 @@ enum class JoinType {
    Inner,
    LeftSemi,
    LeftOuter,
+   /// Term project (TPC-H Q22): anti join that keeps the probe rows without a match (not exists). The build side
+   /// only gives keys (no payload) and they may repeat. The output IUs of the build keys hold the probe keys.
+   Anti,
 };
 
 /// A join in InkFuse. Joins produce very different suboperator DAGs depending on whether

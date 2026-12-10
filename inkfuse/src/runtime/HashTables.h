@@ -95,7 +95,8 @@ struct alignas(64) HashTableSimpleKey {
 /// A hash table with a more complex key. In principle, the key can contain both
 /// a simple part which can just be memcmpared, as well as a set of
 /// successive key slots for more complex data types (such as strings).
-/// Currently we only support using a single string as key.
+/// Term project (TPC-H Q16): the packed key is `complex_key_slots` string pointers (at least one), followed by
+/// `simple_key_size` bytes. Upstream supported a single string only; that case computes what it did before.
 struct alignas(64) HashTableComplexKey {
    /// Unique Hash Table ID.
    static const std::string ID;
@@ -142,8 +143,14 @@ struct alignas(64) HashTableComplexKey {
       uint8_t* tag;
    };
 
-   /// Find the correct slot for the key, or the first one which is empty.
+   /// Find the correct slot for the packed key, or the first one which is empty.
    inline LookupResult findSlotOrEmpty(uint64_t hash, const char* key);
+   /// Hash of a packed key: its strings, then its simple part.
+   inline uint64_t hashKey(const char* key) const;
+   /// Are two packed keys the same? The first string was compared by the caller.
+   inline bool restEquals(const char* k1, const char* k2) const;
+   /// Bytes of the packed key.
+   size_t keyBytes() const { return 8 * complex_key_slots + simple_key_size; }
    /// Find the first empty slot for the given hash.
    inline LookupResult findFirstEmptySlot(uint64_t hash);
    /// Make sure one more slot can be added to the hash table.

@@ -3,6 +3,7 @@
 #include "algebra/suboperators/aggregation/AggComputeUnpack.h"
 #include "algebra/suboperators/aggregation/AggReaderSubop.h"
 #include "algebra/suboperators/aggregation/AggStateCount.h"
+#include "algebra/suboperators/aggregation/AggStateMinMax.h"
 #include "algebra/suboperators/aggregation/AggStateSum.h"
 #include "algebra/suboperators/aggregation/AggregatorSubop.h"
 
@@ -36,6 +37,17 @@ void AggregationFragmentizer::fragmentizeAggregators() {
       auto& agg_iu = generated_ius.emplace_back(IU{type});
       auto& op = pipe.attachSuboperator(AggregatorSubop::build(nullptr, *state, ptr_iu, agg_iu));
       name = op.id();
+   }
+   // Term project: fragmentize min and max over all numeric types.
+   for (const auto& type : TypeDecorator{}.attachNumeric().produce()) {
+      for (const bool is_min : {true, false}) {
+         auto& [name, pipe] = pipes.emplace_back();
+         auto& state = agg_states.emplace_back(std::make_unique<AggStateMinMax>(type, is_min));
+         auto& ptr_iu = generated_ius.emplace_back(IU{IR::Pointer::build(IR::Char::build())});
+         auto& agg_iu = generated_ius.emplace_back(IU{type});
+         auto& op = pipe.attachSuboperator(AggregatorSubop::build(nullptr, *state, ptr_iu, agg_iu));
+         name = op.id();
+      }
    }
 }
 

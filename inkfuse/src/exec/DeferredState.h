@@ -98,11 +98,12 @@ struct ExclusiveHashTableState<HashTableSimpleKey> : public DefferredStateInitia
 /// Complex key hash table.
 template <>
 struct ExclusiveHashTableState<HashTableComplexKey> : public DefferredStateInitializer {
-   ExclusiveHashTableState(uint16_t slots_, size_t payload_size_) : slots(slots_), payload_size(payload_size_){};
+   /// `simple_key_size_` (term project): bytes of the key behind its `slots_` strings.
+   ExclusiveHashTableState(uint16_t slots_, size_t payload_size_, uint16_t simple_key_size_ = 0) : slots(slots_), payload_size(payload_size_), simple_key_size(simple_key_size_){};
 
    void prepare(size_t num_threads) override {
       for (size_t k = 0; k < num_threads; ++k) {
-         hash_tables.push_back(std::make_unique<HashTableComplexKey>(0, 1, payload_size, 8));
+         hash_tables.push_back(std::make_unique<HashTableComplexKey>(simple_key_size, slots, payload_size, 8));
       }
    };
 
@@ -113,6 +114,7 @@ struct ExclusiveHashTableState<HashTableComplexKey> : public DefferredStateIniti
 
    size_t slots;
    size_t payload_size;
+   uint16_t simple_key_size;
    /// The hash tables - first the thread local ones with duplicates, then the
    /// fully merged ones assigned to different threads.
    std::deque<std::unique_ptr<HashTableComplexKey>> hash_tables;

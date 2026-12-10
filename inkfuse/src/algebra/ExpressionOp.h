@@ -49,6 +49,19 @@ struct ExpressionOp : public RelAlgOp {
          StrEquals,
          InList,
          NotLikeTokens,
+         // Term project (TPC-H 22 queries). All four take a runtime parameter as first operand.
+         /// SQL LIKE with % wildcards. The parameter is the list of the pattern's pieces between the wildcards
+         /// (see like_pattern in codegen/backend_c/FunctionsC.cpp).
+         Like,
+         NotLike,
+         /// Does the string start with one of the strings of the parameter list?
+         /// substring(x from 1 for n) in (list) for list entries of n characters.
+         PrefixInList,
+         /// The first n characters of the string as an integer, n is the parameter (int32):
+         /// cast(substring(x from 1 for n) as integer).
+         PrefixToInt,
+         /// A part of a date as int32. The parameter (int32) picks it: 0 year, 1 month, 2 day.
+         DatePart,
       };
 
       // Constructor for regular binary operations.

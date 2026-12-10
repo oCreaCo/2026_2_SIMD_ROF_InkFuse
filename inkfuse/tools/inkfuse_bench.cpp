@@ -36,18 +36,27 @@ binary instead.
 /// The queries used for benchmarking.
 const std::vector<std::pair<std::string, decltype(tpch::q1)*>> queries = {
    {"q1", tpch::q1},
+   {"q2", tpch::q2},
    {"q3", tpch::q3},
    {"q4", tpch::q4},
    {"q5", tpch::q5},
    {"q6", tpch::q6},
+   {"q7", tpch::q7},
+   {"q8", tpch::q8},
+   {"q9", tpch::q9},
    {"q10", tpch::q10},
    {"q11", tpch::q11},
    {"q12", tpch::q12},
    {"q13", tpch::q13},
    {"q14", tpch::q14},
+   {"q15", tpch::q15},
+   {"q16", tpch::q16},
    {"q17", tpch::q17},
    {"q18", tpch::q18},
    {"q19", tpch::q19},
+   {"q20", tpch::q20},
+   {"q21", tpch::q21},
+   {"q22", tpch::q22},
    {"q_bigjoin", tpch::q_bigjoin},
 };
 

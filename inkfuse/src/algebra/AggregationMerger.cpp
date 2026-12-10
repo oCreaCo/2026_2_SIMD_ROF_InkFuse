@@ -1,5 +1,6 @@
 #include "algebra/AggregationMerger.h"
 #include "algebra/Aggregation.h"
+#include "algebra/suboperators/aggregation/AggStateMinMax.h"
 #include "exec/DeferredState.h"
 #include "runtime/HashTables.h"
 #include <vector>
@@ -16,6 +17,43 @@ void mergeSum(std::vector<std::pair<const char*, char*>> pairs, size_t offset) {
       T* dest = reinterpret_cast<T*>(pairs[k].second + offset);
       *dest += *src;
    }
+}
+
+// Term project: merge primitive for the min / max state (AggStateMinMax: the value, then the flag of a seen row).
+template <typename T>
+void mergeMinMax(const std::vector<std::pair<const char*, char*>>& pairs, size_t offset, bool is_min) {
+   for (const auto& [src_row, dest_row] : pairs) {
+      if (*reinterpret_cast<const int64_t*>(src_row + offset + AggStateMinMax::seen_offset) == 0) {
+         continue;
+      }
+      const T src = *reinterpret_cast<const T*>(src_row + offset);
+      T* dest = reinterpret_cast<T*>(dest_row + offset);
+      int64_t* dest_seen = reinterpret_cast<int64_t*>(dest_row + offset + AggStateMinMax::seen_offset);
+      if (*dest_seen == 0 || (is_min ? src < *dest : src > *dest)) {
+         *dest = src;
+      }
+      *dest_seen = 1;
+   }
+}
+
+/// Min / max over the type with id `type`. False for a type without merge primitive.
+bool mergeMinMaxOfType(const std::string& type, const std::vector<std::pair<const char*, char*>>& pairs, size_t offset, bool is_min) {
+   if (type == "UI4") {
+      mergeMinMax<uint32_t>(pairs, offset, is_min);
+   } else if (type == "UI8") {
+      mergeMinMax<uint64_t>(pairs, offset, is_min);
+   } else if (type == "I4" || type == "Date") {
+      mergeMinMax<int32_t>(pairs, offset, is_min);
+   } else if (type == "I8") {
+      mergeMinMax<int64_t>(pairs, offset, is_min);
+   } else if (type == "F4") {
+      mergeMinMax<float>(pairs, offset, is_min);
+   } else if (type == "F8") {
+      mergeMinMax<double>(pairs, offset, is_min);
+   } else {
+      return false;
+   }
+   return true;
 }
 
 }
@@ -85,7 +123,14 @@ void AggregationMerger<HashTableType>::mergeSingleTable(ExecutionContext& ctx, H
    for (const auto& [agg_iu, agg_state] : agg.granules) {
       const IR::TypeArc& agg_type = agg_iu->type;
       // Dispatch onto the right merge primitive.
-      if (agg_type->id() == "UI4") {
+      const std::string state_id = agg_state->id();
+      const bool is_min = state_id.rfind("agg_state_min_", 0) == 0;
+      if (is_min || state_id.rfind("agg_state_max_", 0) == 0) {
+         // Term project: min / max do not add up.
+         if (!mergeMinMaxOfType(agg_type->id(), merge_pairs, curr_offset, is_min)) {
+            throw std::runtime_error("Unsupported merge type for a min / max aggregate");
+         }
+      } else if (agg_type->id() == "UI4") {
          mergeSum<uint32_t>(merge_pairs, curr_offset);
       } else if (agg_type->id() == "UI8") {
          mergeSum<uint64_t>(merge_pairs, curr_offset);

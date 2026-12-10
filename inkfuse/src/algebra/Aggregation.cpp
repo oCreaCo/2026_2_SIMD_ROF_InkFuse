@@ -8,6 +8,7 @@
 #include "algebra/suboperators/row_layout/KeyUnpackerSubop.h"
 #include "algebra/suboperators/sources/HashTableSource.h"
 #include "algebra/suboperators/sources/ScratchPadIUProvider.h"
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <numeric>
@@ -29,6 +30,19 @@ void Aggregation::plan(std::vector<AggregateFunctions::Description> description)
    // Compute the hash table required by this aggregation?
    if (group_by.size() == 1 && dynamic_cast<IR::String*>(group_by[0]->type.get())) {
       requires_complex_ht = true;
+      string_keys = 1;
+   } else if (std::any_of(group_by.begin(), group_by.end(), [](const IU* key) { return dynamic_cast<IR::String*>(key->type.get()) != nullptr; })) {
+      // Term project (TPC-H Q16): several keys with strings among them. The strings are compared by content, so
+      // they need the complex hash table, whose packed key starts with its strings.
+      requires_complex_ht = true;
+      while (string_keys < group_by.size() && dynamic_cast<IR::String*>(group_by[string_keys]->type.get())) {
+         string_keys++;
+      }
+      for (size_t k = string_keys; k < group_by.size(); ++k) {
+         if (dynamic_cast<IR::String*>(group_by[k]->type.get())) {
+            throw std::runtime_error("Aggregation: the string keys have to be the first group by keys.");
+         }
+      }
    }
    // We pack the aggregation keys first.
    for (const IU* key : group_by) {
@@ -134,7 +148,7 @@ void Aggregation::decay(PipelineDAG& dag) const {
    // pipeline which reads from the aggregation is done.
    DefferredStateInitializer* hash_table = nullptr;
    if (requires_complex_ht) {
-      auto& deferred = dag.attachHashTableComplexKey(dag.getPipelines().size(), 1, payload_size);
+      auto& deferred = dag.attachHashTableComplexKey(dag.getPipelines().size(), string_keys, payload_size, key_size - 8 * string_keys);
       deferred.state_merger.reset(new AggregationMerger<HashTableComplexKey>(*this, deferred));
       hash_table = &deferred;
    } else {

@@ -93,6 +93,7 @@ set(SRC_CC
         "${CMAKE_SOURCE_DIR}/src/algebra/suboperators/aggregation/AggregatorSubop.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/suboperators/aggregation/AggState.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/suboperators/aggregation/AggStateCount.cpp"
+        "${CMAKE_SOURCE_DIR}/src/algebra/suboperators/aggregation/AggStateMinMax.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/suboperators/aggregation/AggStateSum.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/suboperators/expressions/ExpressionHelpers.cpp"
         "${CMAKE_SOURCE_DIR}/src/algebra/suboperators/expressions/ExpressionSubop.cpp"

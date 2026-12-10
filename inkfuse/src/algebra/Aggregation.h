@@ -55,6 +55,8 @@ struct Aggregation : public RelAlgOp {
    size_t payload_size = 0;
    /// Does this aggregation require a complex hash table?
    bool requires_complex_ht = false;
+   /// The strings at the front of the group by keys of a complex hash table.
+   size_t string_keys = 0;
 
    friend class AggregationMerger<HashTableSimpleKey>;
    friend class AggregationMerger<HashTableComplexKey>;

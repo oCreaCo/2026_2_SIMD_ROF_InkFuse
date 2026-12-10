@@ -2,6 +2,7 @@
 #include "algebra/suboperators/aggregation/AggComputeAvg.h"
 #include "algebra/suboperators/aggregation/AggComputeUnpack.h"
 #include "algebra/suboperators/aggregation/AggStateCount.h"
+#include "algebra/suboperators/aggregation/AggStateMinMax.h"
 #include "algebra/suboperators/aggregation/AggStateSum.h"
 #include "algebra/suboperators/row_layout/KeyUnpackerSubop.h"
 
@@ -32,6 +33,13 @@ RegistryEntry resolveSum(const IU& agg_iu) {
    return result;
 }
 
+RegistryEntry resolveMinMax(const IU& agg_iu, bool is_min) {
+   // Term project: the value is the first member of the state.
+   auto result = computeAsUnpack(agg_iu.type);
+   result.granules.push_back(std::make_unique<AggStateMinMax>(agg_iu.type, is_min));
+   return result;
+}
+
 RegistryEntry resolveAvg(const IU& agg_iu) {
    RegistryEntry result;
    // Avg always returns a double in InkFuse.
@@ -58,7 +66,9 @@ RegistryEntry lookupSubops(const Description& description) {
          case Opcode::Avg:
             return resolveAvg(description.agg_iu);
          case Opcode::Min:
+            return resolveMinMax(description.agg_iu, true);
          case Opcode::Max:
+            return resolveMinMax(description.agg_iu, false);
          case Opcode::Median:
             throw std::runtime_error("Aggregate function not implemented.");
       }

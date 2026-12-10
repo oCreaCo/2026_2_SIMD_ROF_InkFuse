@@ -44,6 +44,26 @@ std::unique_ptr<Print> q11(const Schema& schema);
 std::unique_ptr<Print> q12(const Schema& schema);
 /// Small-quantity-order revenue: correlated subquery as aggregate and join back.
 std::unique_ptr<Print> q17(const Schema& schema);
+/// The queries below need the engine additions of the term project: LIKE, year and phone prefix expressions,
+/// min / max aggregates, group by several keys with strings, anti join.
+/// Minimum cost supplier: min per part, joined back (LIKE, min).
+std::unique_ptr<Print> q2(const Schema& schema);
+/// Volume shipping: six tables, group by two nation names and a year.
+std::unique_ptr<Print> q7(const Schema& schema);
+/// National market share: eight tables, CASE WHEN as a factor, ratio of two sums per year.
+std::unique_ptr<Print> q8(const Schema& schema);
+/// Product type profit: join on the composite key of partsupp, group by nation name and year (LIKE).
+std::unique_ptr<Print> q9(const Schema& schema);
+/// Top supplier: the view is aggregated twice, max over it (max).
+std::unique_ptr<Print> q15(const Schema& schema);
+/// Parts / supplier relationship: count(distinct) as two aggregations on three keys with strings (NOT LIKE).
+std::unique_ptr<Print> q16(const Schema& schema);
+/// Potential part promotion: nested IN and a correlated subquery as aggregations joined back (LIKE, max).
+std::unique_ptr<Print> q20(const Schema& schema);
+/// Suppliers who kept orders waiting: candidate orders first, EXISTS and NOT EXISTS as counts over their lineitems.
+std::unique_ptr<Print> q21(const Schema& schema);
+/// Global sales opportunity: scalar average, NOT EXISTS as anti join, group by phone prefix.
+std::unique_ptr<Print> q22(const Schema& schema);
 
 /// Some interesting custom queries. See /tpch for query text.
 std::unique_ptr<Print> q_bigjoin(const Schema& schema);

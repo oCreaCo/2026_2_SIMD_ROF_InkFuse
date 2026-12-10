@@ -493,6 +493,11 @@ void BackendC::compileExpression(const IR::Expr& expr, ScopedWriter::Statement& 
          static const std::unordered_map<IR::ArithmeticExpr::Opcode, std::string> function_call_map{
             {IR::ArithmeticExpr::Opcode::StrInList, "in_strlist"},
             {IR::ArithmeticExpr::Opcode::NotLikeTokens, "not_like_tokens"},
+            {IR::ArithmeticExpr::Opcode::StrLike, "like_pattern"},
+            {IR::ArithmeticExpr::Opcode::StrNotLike, "not_like_pattern"},
+            {IR::ArithmeticExpr::Opcode::StrPrefixInList, "prefix_in_strlist"},
+            {IR::ArithmeticExpr::Opcode::StrPrefixToInt, "prefix_to_int"},
+            {IR::ArithmeticExpr::Opcode::DatePart, "date_part"},
          };
          if (type.code == IR::ArithmeticExpr::Opcode::StrEquals) {
             // Strcmp needs to return 0 for two strings to be equal.

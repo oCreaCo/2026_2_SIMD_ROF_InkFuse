@@ -87,9 +87,56 @@ struct ComplexHashTableTestT : public ::testing::TestWithParam<size_t> {
 
 // Simple test for failing hash table construction.
 TEST(complex_hash_table, bad_args) {
-   EXPECT_ANY_THROW(HashTableComplexKey(1, 1, 16, 4));
-   EXPECT_ANY_THROW(HashTableComplexKey(0, 2, 16, 4));
+   // Term project: a key of several strings and a simple part is supported now, a key without string is not.
+   EXPECT_ANY_THROW(HashTableComplexKey(4, 0, 16, 4));
    EXPECT_ANY_THROW(HashTableComplexKey(0, 1, 16, 5));
+}
+
+// Term project: keys of two strings and four bytes. Keys that differ in one part are different keys, and the
+// strings are compared by content.
+TEST(complex_hash_table, several_strings_and_simple_part) {
+   struct Key {
+      const char* first;
+      const char* second;
+      int32_t number;
+   } __attribute__((packed));
+   HashTableComplexKey ht(4, 2, 8, 4);
+   const auto strings = buildRandomStrings(12);
+   std::vector<Key> keys;
+   for (size_t a = 0; a < strings.size(); ++a) {
+      for (size_t b = 0; b < strings.size(); ++b) {
+         for (int32_t number = 0; number < 5; ++number) {
+            keys.push_back(Key{strings[a].data(), strings[b].data(), number});
+         }
+      }
+   }
+   for (size_t k = 0; k < keys.size(); ++k) {
+      const char* key_ptr = reinterpret_cast<const char*>(&keys[k]);
+      ASSERT_EQ(ht.lookup(key_ptr), nullptr);
+      char* slot;
+      bool inserted;
+      ht.lookupOrInsert(&slot, &inserted, key_ptr);
+      ASSERT_TRUE(inserted);
+      EXPECT_EQ(std::memcmp(slot, key_ptr, sizeof(Key)), 0);
+      // The payload behind the key.
+      *reinterpret_cast<uint64_t*>(slot + sizeof(Key)) = k;
+      EXPECT_EQ(ht.size(), k + 1);
+   }
+   // The table grew on the way. Look the keys up through copies of the strings at other addresses.
+   const std::vector<std::string> copies = strings;
+   for (size_t k = 0; k < keys.size(); ++k) {
+      const size_t a = k / (strings.size() * 5);
+      const size_t b = (k / 5) % strings.size();
+      const Key copy{copies[a].data(), copies[b].data(), keys[k].number};
+      const char* key_ptr = reinterpret_cast<const char*>(&copy);
+      char* slot;
+      bool inserted;
+      ht.lookupOrInsert(&slot, &inserted, key_ptr);
+      EXPECT_FALSE(inserted);
+      ASSERT_EQ(slot, ht.lookup(key_ptr));
+      EXPECT_EQ(*reinterpret_cast<uint64_t*>(slot + sizeof(Key)), k);
+   }
+   EXPECT_EQ(ht.size(), keys.size());
 }
 
 TEST_P(ComplexHashTableTestT, inserts_lookups) {

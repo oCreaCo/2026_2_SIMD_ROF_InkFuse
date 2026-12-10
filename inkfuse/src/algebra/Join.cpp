@@ -113,6 +113,10 @@ void Join::plan() {
       // A left semi join should not have any payload on the probe side.
       assert(payload_right.empty());
    }
+   if (type == JoinType::Anti && !payload_left.empty()) {
+      // There is no matching build row to take a payload from.
+      throw std::runtime_error("An anti join has no payload on the build side.");
+   }
 
    // Set up the right side output IUs.
    for (const IU* key : keys_right) {
@@ -273,6 +277,10 @@ void Join::decayPkJoin(inkfuse::PipelineDAG& dag) const {
          if (type == JoinType::LeftSemi) {
             // Lookup on a slot disables the slot, giving semi-join behaviour.
             probe_pipe.attachSuboperator(RuntimeFunctionSubop::htLookupWithHash<AtomicHashTable<SimpleKeyComparator>, true>(this, *lookup_right, *scratch_pad_right, *hash_right, /* prefetch_pseudo = */ nullptr, &ht_state));
+         } else if (type == JoinType::Anti) {
+            // Term project: the lookup returns the packed probe key for a key that is not in the table, and null for
+            // one that is. The filter below then keeps the rows without match, and the "build side" unpacks the probe key.
+            probe_pipe.attachSuboperator(RuntimeFunctionSubop::htLookupWithHash<AtomicHashTable<SimpleKeyComparator>, false>(this, *lookup_right, *scratch_pad_right, *hash_right, /* prefetch_pseudo = */ nullptr, &ht_state, /* anti = */ true));
          } else {
             // Regular lookup that does not disable slots.
             probe_pipe.attachSuboperator(RuntimeFunctionSubop::htLookupWithHash<AtomicHashTable<SimpleKeyComparator>, false>(this, *lookup_right, *scratch_pad_right, *hash_right, /* prefetch_pseudo = */ nullptr, &ht_state));

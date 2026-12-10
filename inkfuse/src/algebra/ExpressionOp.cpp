@@ -22,7 +22,8 @@ IR::TypeArc ExpressionOp::derive(ComputeNode::Type code, const std::vector<IR::T
       ComputeNode::Type::Less, ComputeNode::Type::LessEqual,
       ComputeNode::Type::Greater, ComputeNode::Type::GreaterEqual,
       ComputeNode::Type::StrEquals, ComputeNode::Type::And,
-      ComputeNode::Type::Or, ComputeNode::Type::InList, ComputeNode::Type::NotLikeTokens};
+      ComputeNode::Type::Or, ComputeNode::Type::InList, ComputeNode::Type::NotLikeTokens,
+      ComputeNode::Type::Like, ComputeNode::Type::NotLike, ComputeNode::Type::PrefixInList};
    if (bool_returning.contains(code)) {
       return IR::Bool::build();
    }

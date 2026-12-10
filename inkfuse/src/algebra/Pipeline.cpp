@@ -251,8 +251,8 @@ HashTableSimpleKeyState& PipelineDAG::attachHashTableSimpleKey(size_t discard_af
    return static_cast<HashTableSimpleKeyState&>(*inserted.second);
 }
 
-HashTableComplexKeyState& PipelineDAG::attachHashTableComplexKey(size_t discard_after, uint16_t slots, size_t payload_size) {
-   auto& inserted = runtime_state.emplace_back(discard_after, std::make_unique<HashTableComplexKeyState>(slots, payload_size));
+HashTableComplexKeyState& PipelineDAG::attachHashTableComplexKey(size_t discard_after, uint16_t slots, size_t payload_size, uint16_t simple_key_size) {
+   auto& inserted = runtime_state.emplace_back(discard_after, std::make_unique<HashTableComplexKeyState>(slots, payload_size, simple_key_size));
    return static_cast<HashTableComplexKeyState&>(*inserted.second);
 }
 

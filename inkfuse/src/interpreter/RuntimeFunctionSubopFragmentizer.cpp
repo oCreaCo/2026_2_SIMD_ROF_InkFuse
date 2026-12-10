@@ -73,6 +73,15 @@ RuntimeFunctionSubopFragmentizer::RuntimeFunctionSubopFragmentizer() {
          name = op.id();
       }
       {
+         // Term project: lookup of an anti join.
+         auto& [name, pipe] = pipes.emplace_back();
+         const auto& hash = generated_ius.emplace_back(IR::UnsignedInt::build(8));
+         const auto& key = generated_ius.emplace_back(in_type);
+         const auto& result = generated_ius.emplace_back(IR::Pointer::build(IR::Char::build()));
+         const auto& op = pipe.attachSuboperator(RuntimeFunctionSubop::htLookupWithHash<AtomicHashTable<SimpleKeyComparator>, false>(nullptr, result, key, hash, nullptr, nullptr, true));
+         name = op.id();
+      }
+      {
          // Lookup disable slot:
          auto& [name, pipe] = pipes.emplace_back();
          const auto& hash = generated_ius.emplace_back(IR::UnsignedInt::build(8));
@@ -159,6 +168,14 @@ RuntimeFunctionSubopFragmentizer::RuntimeFunctionSubopFragmentizer() {
       const auto& key = generated_ius.emplace_back(IR::String::build());
       const auto& result_ptr = generated_ius.emplace_back(IR::Pointer::build(IR::Char::build()));
       // No pseudo-IU inputs, these only matter for more complex DAGs.
+      const auto& op = pipe.attachSuboperator(RuntimeFunctionSubop::htLookupOrInsert<HashTableComplexKey>(nullptr, &result_ptr, key, {}));
+      name = op.id();
+   }
+   // Term project: lookup with insert on the complex hash table with a packed key (strings and further keys).
+   {
+      auto& [name, pipe] = pipes.emplace_back();
+      const auto& key = generated_ius.emplace_back(IR::ByteArray::build(0));
+      const auto& result_ptr = generated_ius.emplace_back(IR::Pointer::build(IR::Char::build()));
       const auto& op = pipe.attachSuboperator(RuntimeFunctionSubop::htLookupOrInsert<HashTableComplexKey>(nullptr, &result_ptr, key, {}));
       name = op.id();
    }

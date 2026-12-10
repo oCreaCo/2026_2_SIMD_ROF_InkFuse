@@ -150,7 +150,7 @@ struct PipelineDAG {
    /// Attach a simple hash table to the runtime state of the PipelineDAG.
    HashTableSimpleKeyState& attachHashTableSimpleKey(size_t discard_after, size_t key_size, size_t payload_size);
    /// Attach a complex hash table to the runtime state of the PipelineDAG.
-   HashTableComplexKeyState& attachHashTableComplexKey(size_t discard_after, uint16_t slots, size_t payload_size);
+   HashTableComplexKeyState& attachHashTableComplexKey(size_t discard_after, uint16_t slots, size_t payload_size, uint16_t simple_key_size = 0);
    /// Attach a direct lookup hash table to the runtime state of the PipelineDAG.
    HashTableDirectLookupState& attachHashTableDirectLookup(size_t discard_after, size_t payload_size);
 

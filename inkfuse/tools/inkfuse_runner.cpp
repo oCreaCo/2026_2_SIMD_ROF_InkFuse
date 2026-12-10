@@ -36,10 +36,19 @@ bool mute = false;
 
 /// Term project: the TPC-H queries upstream does not have (TPCH22.cpp).
 const std::unordered_map<std::string, std::unique_ptr<Print> (*)(const Schema&)> added_queries{
+   {"q2", tpch::q2},
+   {"q7", tpch::q7},
+   {"q8", tpch::q8},
+   {"q9", tpch::q9},
    {"q10", tpch::q10},
    {"q11", tpch::q11},
    {"q12", tpch::q12},
+   {"q15", tpch::q15},
+   {"q16", tpch::q16},
    {"q17", tpch::q17},
+   {"q20", tpch::q20},
+   {"q21", tpch::q21},
+   {"q22", tpch::q22},
 };
 
 std::vector<std::string> splitCommand(const std::string& command) {

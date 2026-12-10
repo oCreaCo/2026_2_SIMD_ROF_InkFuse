@@ -22,6 +22,11 @@ const std::unordered_map<Type, std::string> expr_names{
    {Type::StrEquals, "streq"},
    {Type::InList, "string_in"},
    {Type::NotLikeTokens, "string_like"},
+   {Type::Like, "string_pattern"},
+   {Type::NotLike, "string_notpattern"},
+   {Type::PrefixInList, "string_prefixin"},
+   {Type::PrefixToInt, "string_prefixint"},
+   {Type::DatePart, "datepart"},
 };
 
 /// Map from algebra expression types to IR expressions in the jitted code.
@@ -40,7 +45,12 @@ const std::unordered_map<Type, IR::ArithmeticExpr::Opcode> code_map{
    {Type::Neq, IR::ArithmeticExpr::Opcode::Neq},
    {Type::StrEquals, IR::ArithmeticExpr::Opcode::StrEquals},
    {Type::InList, IR::ArithmeticExpr::Opcode::StrInList},
-   {Type::NotLikeTokens, IR::ArithmeticExpr::Opcode::NotLikeTokens}};
+   {Type::NotLikeTokens, IR::ArithmeticExpr::Opcode::NotLikeTokens},
+   {Type::Like, IR::ArithmeticExpr::Opcode::StrLike},
+   {Type::NotLike, IR::ArithmeticExpr::Opcode::StrNotLike},
+   {Type::PrefixInList, IR::ArithmeticExpr::Opcode::StrPrefixInList},
+   {Type::PrefixToInt, IR::ArithmeticExpr::Opcode::StrPrefixToInt},
+   {Type::DatePart, IR::ArithmeticExpr::Opcode::DatePart}};
 }
 
 }

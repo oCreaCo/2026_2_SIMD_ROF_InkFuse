@@ -126,6 +126,12 @@ struct ArithmeticExpr : public BinaryExpr {
       StrInList,
       /// Not Like with some tokens - not really an arithmetic function, but easiest to put here for now.
       NotLikeTokens,
+      /// Term project (TPC-H 22 queries): function calls like the three above, see ExpressionOp::ComputeNode::Type.
+      StrLike,
+      StrNotLike,
+      StrPrefixInList,
+      StrPrefixToInt,
+      DatePart,
    };
 
    /// Opcode of this expression.
