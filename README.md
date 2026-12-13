@@ -108,7 +108,54 @@ Geometric means over the 22 queries:
 
 ## Repository layout
 
-- `inkfuse/`: engine source. It holds upstream InkFuse ([wagjamin/inkfuse](https://github.com/wagjamin/inkfuse) at `8b6b31b`) and this project's changes on top. See `inkfuse/README.md` for the engine itself.
+- `inkfuse/`: engine source. The `init` commit holds upstream InkFuse ([wagjamin/inkfuse](https://github.com/wagjamin/inkfuse) at `8b6b31b`), and the commits after it hold this project's changes. Their phase names map to the steps:
+  - Phase 0: TPC-H Q1–Q22 and an upstream fix.
+  - Phases 1, 3 and 4: measurement tools.
+  - Phase 5: table statistics and the machine profile.
+  - Phase 6: Step 1.
+  - Phase 7: Step 2.
+  - Phase 8: Step 3 (named "Optimization" in the commit messages).
+
+  See `inkfuse/README.md` for the engine itself.
+- `scripts/reproduce.sh`: builds the engine and runs the evaluation (calibration, then TPC-H at each scale factor).
+- `scripts/make_general_profile.py`: fits the machine profile from the calibration run. `make_pruning_profile.py` provides helpers for it.
+
+## Reproducing the results
+
+**Requirements:**
+- Linux on x86-64 with AVX-512. Steps 2 and 3 generate AVX-512 code.
+- `clang-14`, `clang++-14`, CMake and `numactl`.
+- Python 3 with numpy and pandas.
+- Network access for the build, which fetches gflags, googletest and xxHash from GitHub.
+
+```sh
+git clone https://github.com/oCreaCo/2026_2_SIMD_ROF_InkFuse && cd 2026_2_SIMD_ROF_InkFuse
+
+# TPC-H data: one directory of dbgen .tbl files per scale factor, e.g. /data/tpch/sf100
+(cd inkfuse/reproduce && ./generate_tpch.sh 100 && mv data /data/tpch/sf100)
+
+# Build, calibrate the machine profile, run 22 queries x 7 configurations per scale factor
+scripts/reproduce.sh /data/tpch results               # SF1, SF10, SF100, SF300
+SFS="1 10" scripts/reproduce.sh /data/tpch results    # a subset of the scale factors
+```
+
+**Output.** `scripts/reproduce.sh` writes:
+- the profile to `results/calibration/machine_profile.txt`;
+- one directory per scale factor, `results/sf<N>/`, holding:
+  - `result_inkfuse_<backend>_<N>.csv`: latency per query and repetition;
+  - `pipelines_inkfuse_<backend>_<N>.csv`: wall time, compile time, JIT fragments, estimates and the pruning decision per pipeline.
+
+The header of the script lists:
+- the configurations and their backend names;
+- the repetitions;
+- the environment variables for smaller runs;
+- the time and memory of the README's run: about 14.5 h in all, and 431 GiB at SF300.
+
+**Notes:**
+- Run one InkFuse process at a time. Generated code goes to fixed paths `/tmp/<name>.{c,so}`.
+- After `git checkout` or a reboot, run `make inkfuse_install_runtime` in `inkfuse/build` again. The JIT links against runtime objects in `/tmp` and includes a precompiled header built from the source tree. `scripts/reproduce.sh` does this itself.
+
+**Unit tests:** run `make -j16 tester && ./tester` in `inkfuse/build`.
 
 ## References
 
