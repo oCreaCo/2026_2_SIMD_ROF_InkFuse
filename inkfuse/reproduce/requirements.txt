@@ -1,0 +1,5 @@
+duckdb==0.9.1
+tableauhyperapi
+numpy
+matplotlib
+pandas
